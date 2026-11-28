@@ -103,9 +103,20 @@ def list_media(
             filename=item.filename,
             storage_path=storage.to_public_upload_path(item.storage_path),
             duration_sec=item.duration_sec,
+            source_type=_asset_source_type(item),
         )
         for item in items
     ]
+
+
+def _asset_source_type(asset: MediaAsset) -> str | None:
+    try:
+        metadata = json.loads(asset.metadata_json or "{}")
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(metadata, dict):
+        return None
+    return str(metadata.get("source_type") or "").strip() or None
 
 
 @router.get("/{asset_id}/thumbnail")

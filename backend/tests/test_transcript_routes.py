@@ -915,9 +915,13 @@ def test_transcript_uses_ingested_source_title_for_lyrics_lookup(
     lyrics_hints: list[str] = []
 
     def fake_lyrics_lookup(
-        transcript: TranscriptPayload, *, filename: str, duration_sec: float
+        transcript: TranscriptPayload,
+        *,
+        filename: str,
+        duration_sec: float,
+        report: object = None,
     ) -> TranscriptPayload:
-        del duration_sec
+        del duration_sec, report
         lyrics_hints.append(filename)
         return transcript
 
@@ -1462,7 +1466,7 @@ def test_transcript_generate_auto_mode_uses_speech_path_for_song_filenames(
     )
     monkeypatch.setattr(
         "app.routers.transcript.maybe_apply_reference_lyrics",
-        lambda payload, *, filename, duration_sec: payload,
+        lambda payload, *, filename, duration_sec, report=None: payload,
     )
 
     with TestClient(app) as client:
@@ -1561,7 +1565,7 @@ def test_transcript_generate_song_auto_skips_stale_existing_transcript_reuse(
     )
     monkeypatch.setattr(
         "app.routers.transcript.maybe_apply_reference_lyrics",
-        lambda payload, *, filename, duration_sec: payload,
+        lambda payload, *, filename, duration_sec, report=None: payload,
     )
 
     with TestClient(app) as client:

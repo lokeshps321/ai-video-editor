@@ -173,3 +173,43 @@ def test_media_waveform_returns_500_on_extraction_failure(
         uploaded = _upload_media(client, project_id, filename="wave-error.mp4")
         response = client.get(f"/api/v1/media/{uploaded['id']}/waveform")
         assert response.status_code == 500
+
+
+def test_media_list_reports_stock_import_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    from sqlmodel import Session
+
+    from app.database import engine
+    from app.models import MediaAsset
+
+    monkeypatch.setattr("app.routers.media.probe_duration_seconds", lambda _: 6.5)
+    monkeypatch.setattr(
+        "app.routers.media.probe_stream_flags",
+        lambda _: {"has_video": True, "has_audio": True},
+    )
+
+    with TestClient(app) as client:
+        project_id = _create_project(client)
+        uploaded = _upload_media(client, project_id, filename="own.mp4")
+        with Session(engine) as session:
+            stock = MediaAsset(
+                project_id=project_id,
+                media_type="video",
+                filename="Pexels 123 - Someone",
+                storage_path=f"{project_id}/stock.mp4",
+                mime_type="video/mp4",
+                duration_sec=6.0,
+                metadata_json=json.dumps({"source_type": "pexels_video"}),
+            )
+            session.add(stock)
+            session.commit()
+            stock_id = stock.id
+
+        items = {
+            item["id"]: item
+            for item in client.get(f"/api/v1/media?project_id={project_id}").json()
+        }
+        assert uploaded["source_type"] is None
+        assert items[uploaded["id"]]["source_type"] is None
+        assert items[stock_id]["source_type"] == "pexels_video"

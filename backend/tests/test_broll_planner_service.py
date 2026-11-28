@@ -133,3 +133,70 @@ def test_plan_broll_prioritizes_metric_and_process_visuals(monkeypatch) -> None:
         for beat in beats
     )
     assert any("metric" in str(beat["rationale"]).lower() or "payoff" in str(beat["rationale"]).lower() for beat in beats)
+
+
+def test_plan_broll_backfills_text_when_cloud_beats_omit_it(monkeypatch) -> None:
+    # The cloud planner often returns only timings; the beat must still carry
+    # the spoken words in its window so search meaning isn't invented.
+    monkeypatch.setattr(
+        "app.broll_planner_service._cloud_plan",
+        lambda **_: (
+            [
+                {
+                    "beat_index": 0,
+                    "start_sec": 5.0,
+                    "end_sec": 7.5,
+                    "section_label": "setup",
+                    "intent_label": "supporting_visual",
+                    "source_strategy": "local_first",
+                    "shot_style": "wide",
+                    "should_place": True,
+                    "confidence": 0.7,
+                    "rationale": "Cloud planner refinement",
+                    "concept_text": "",
+                    "segment_text": "",
+                    "anchor_word_ids": [],
+                    "query_hints": [],
+                    "metadata": {},
+                }
+            ],
+            "test-model",
+        ),
+    )
+    words = _planner_words()
+    result = plan_broll(
+        words=words,
+        transcript_text=" ".join(str(word["text"]) for word in words),
+        transcript_duration_sec=120.0,
+        max_slots=4,
+        min_chunk_words=3,
+        assets=[],
+        include_external_sources=True,
+    )
+
+    beat = result["beats"][0]
+    assert beat["segment_text"] == "product demo screen workflow."
+    assert beat["anchor_word_ids"] == ["pw5", "pw6", "pw7", "pw8"]
+    assert beat["concept_text"] not in ("", "general scene")
+
+
+def test_plan_broll_keeps_kannada_words_whole(monkeypatch) -> None:
+    monkeypatch.setattr("app.broll_planner_service._cloud_plan", lambda **_: (None, None))
+    lyric = "ಬಿಸಿಲು ಕುದುರೆಯೊಂದು ಎದೆಯಿಂದ ಓಡಿದಂತೆ"
+    words = [
+        {"id": f"kw{i}", "text": token, "start_sec": i * 0.8, "end_sec": i * 0.8 + 0.6}
+        for i, token in enumerate(lyric.split())
+    ]
+    result = plan_broll(
+        words=words,
+        transcript_text=lyric,
+        transcript_duration_sec=4.0,
+        max_slots=2,
+        min_chunk_words=2,
+        assets=[],
+        include_external_sources=True,
+    )
+
+    concepts = " ".join(str(beat["concept_text"]) for beat in result["beats"])
+    assert "ಬಿಸಿಲು" in concepts
+    assert "general scene" not in concepts

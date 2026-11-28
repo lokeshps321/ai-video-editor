@@ -4,7 +4,9 @@ import re
 
 
 _SENTENCE_END_RE = re.compile(r"[.!?]$")
-_WORD_RE = re.compile(r"[\w']+")
+# \w skips Indic vowel signs (combining marks), which would shred words like
+# "ಬಿಸಿಲು" into single letters; include the Indic blocks minus the dandas.
+_WORD_RE = re.compile(r"[\w'ऀ-ॣ०-෿]+")
 _STOP_WORDS = {
     "a",
     "an",

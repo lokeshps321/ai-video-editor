@@ -34,6 +34,40 @@ from ._transcription_text import (
 _perf_logger = logging.getLogger(__name__)
 
 
+def _repair_local_order_inversions(
+    words: list[TranscriptWordPayload],
+) -> list[TranscriptWordPayload]:
+    """Make start times follow recognition order when they disagree slightly.
+
+    Whisper (via Groq) returns words in the order it heard them, but its word
+    timestamps can run a few tens of ms backwards ("sisters"=6.08s, "This"=6.04s
+    for "my sisters. This means"). Sorting by start then swaps the words. Within
+    one recognition pass, trust the order and nudge the start forward instead.
+    Larger jumps, or a change of pass (gap-fill/rescue words appended after the
+    primary pass), are left alone for the time sort to merge.
+    """
+    tolerance_sec = _env_float("TRANSCRIBE_WORD_ORDER_REPAIR_SEC", 0.35, 0.0)
+    if tolerance_sec <= 0 or len(words) < 2:
+        return list(words)
+    repaired: list[TranscriptWordPayload] = [words[0]]
+    for item in words[1:]:
+        previous = repaired[-1]
+        prev_start = float(previous.start_sec)
+        start_sec = float(item.start_sec)
+        same_pass = _normalize_source_pass(item.source_pass) == _normalize_source_pass(
+            previous.source_pass
+        )
+        if same_pass and start_sec <= prev_start and prev_start - start_sec <= tolerance_sec:
+            new_start = prev_start + 0.01
+            item = _copy_word_payload(
+                item,
+                start_sec=new_start,
+                end_sec=max(float(item.end_sec), new_start + 0.02),
+            )
+        repaired.append(item)
+    return repaired
+
+
 def _normalize_words(
     words: list[TranscriptWordPayload],
     duration_sec: float,
@@ -64,7 +98,9 @@ def _normalize_words(
         timestamp_offset_sec = 0.0
 
     prelim: list[TranscriptWordPayload] = []
-    for item in sorted(words, key=lambda entry: entry.start_sec):
+    for item in sorted(
+        _repair_local_order_inversions(words), key=lambda entry: entry.start_sec
+    ):
         # Apply global timestamp offset (only on initial generation)
         raw_start = float(item.start_sec) + timestamp_offset_sec
         raw_end = float(item.end_sec) + timestamp_offset_sec
@@ -249,6 +285,13 @@ def _detect_hallucinations(
     # Keep default behavior simple to avoid over-pruning valid words.
     # Strict mode enables stronger phrase/backtrack suppression for noisy music-heavy audio.
     if not _env_bool("TRANSCRIBE_HALLUCINATION_STRICT", False):
+        return cleaned
+    # Speakers repeat on purpose: a refrain ("we bring that to the screen" x3)
+    # or a list ("Mr. Pacino, Mr. Dern"). Strict mode's repeat/backtrack rules
+    # read those as decoder loops and delete real speech, so keep it to music.
+    if (profile == "speech" or mode == "speech") and not _env_bool(
+        "TRANSCRIBE_HALLUCINATION_STRICT_IN_SPEECH", False
+    ):
         return cleaned
 
     # Collapse repeated short phrases that recur many times in a tight window
@@ -488,7 +531,9 @@ def _drop_impossible_rate_words(
         return words
 
     min_run = _env_int("TRANSCRIBE_HALLUCINATION_MIN_RUN", 5, 2)
-    max_words_per_sec = _env_float("TRANSCRIBE_MAX_WORDS_PER_SEC", 9.0, 1.0)
+    # Real hallucination bursts run ~50 words/sec. Whisper squeezes fast but real
+    # speech to ~10 words/sec ("I've got to add this to" in 0.65s), so 9 deleted it.
+    max_words_per_sec = _env_float("TRANSCRIBE_MAX_WORDS_PER_SEC", 15.0, 1.0)
     max_drop_ratio = _env_float("TRANSCRIBE_RATE_HALLUCINATION_MAX_DROP_RATIO", 0.5, 0.0)
     if len(words) < min_run:
         return words
@@ -1196,136 +1241,3 @@ def _apply_word_filters(
     # (e.g., "thank you for watching" mid-video during a silence gap).
     filtered = _remove_hallucination_phrases_in_silence_gaps(filtered, duration_sec)
     return filtered
-
-
-def _song_validator_support_flags(
-    words: list[TranscriptWordPayload],
-    validator_words: list[TranscriptWordPayload],
-    *,
-    time_pad_sec: float,
-) -> list[bool]:
-    validator_index: dict[str, list[TranscriptWordPayload]] = {}
-    for validator_word in validator_words:
-        token = _normalize_token(validator_word.text)
-        if not token:
-            continue
-        validator_index.setdefault(token, []).append(validator_word)
-
-    supported: list[bool] = []
-    for word in words:
-        token = _normalize_token(word.text)
-        if not token:
-            supported.append(True)
-            continue
-        midpoint = _word_midpoint_sec(word)
-        matches = validator_index.get(token, [])
-        is_supported = any(
-            abs(_word_midpoint_sec(candidate) - midpoint) <= time_pad_sec
-            or (
-                float(candidate.start_sec) <= (float(word.end_sec) + time_pad_sec)
-                and float(candidate.end_sec) >= (float(word.start_sec) - time_pad_sec)
-            )
-            for candidate in matches
-        )
-        supported.append(is_supported)
-    return supported
-
-
-def _stabilize_song_words_with_validator(
-    words: list[TranscriptWordPayload],
-    validator_words: list[TranscriptWordPayload],
-    duration_sec: float,
-) -> list[TranscriptWordPayload]:
-    if len(words) < 4 or len(validator_words) < 2:
-        return words
-
-    time_pad_sec = _env_float("TRANSCRIBE_SONG_VALIDATION_TIME_PAD_SEC", 0.55, 0.1)
-    cluster_gap_sec = _env_float(
-        "TRANSCRIBE_SONG_VALIDATION_CLUSTER_GAP_SEC", 0.55, 0.05
-    )
-    boundary_gap_sec = _env_float(
-        "TRANSCRIBE_SONG_VALIDATION_BOUNDARY_GAP_SEC", 0.9, 0.1
-    )
-    max_cluster_words = _env_int("TRANSCRIBE_SONG_VALIDATION_MAX_CLUSTER_WORDS", 8, 1)
-    max_cluster_span_sec = _env_float(
-        "TRANSCRIBE_SONG_VALIDATION_MAX_CLUSTER_SPAN_SEC", 2.4, 0.2
-    )
-    edge_window_sec = _env_float(
-        "TRANSCRIBE_SONG_VALIDATION_EDGE_WINDOW_SEC", 18.0, 1.0
-    )
-
-    exact_supported = _song_validator_support_flags(
-        words,
-        validator_words,
-        time_pad_sec=time_pad_sec,
-    )
-
-    soft_supported = list(exact_supported)
-    for index, word in enumerate(words):
-        if soft_supported[index]:
-            continue
-        token = _normalize_token(word.text)
-        if not token or token not in _HALLUCINATION_STOPWORDS:
-            continue
-        if (index > 0 and exact_supported[index - 1]) or (
-            index + 1 < len(words) and exact_supported[index + 1]
-        ):
-            soft_supported[index] = True
-
-    validator_midpoints = [_word_midpoint_sec(word) for word in validator_words]
-    drop_indices: set[int] = set()
-    index = 0
-    while index < len(words):
-        if soft_supported[index]:
-            index += 1
-            continue
-        cluster = [index]
-        next_index = index + 1
-        while next_index < len(words):
-            gap_sec = max(
-                0.0,
-                float(words[next_index].start_sec)
-                - float(words[next_index - 1].end_sec),
-            )
-            if soft_supported[next_index] or gap_sec > cluster_gap_sec:
-                break
-            cluster.append(next_index)
-            next_index += 1
-
-        cluster_start = float(words[cluster[0]].start_sec)
-        cluster_end = float(words[cluster[-1]].end_sec)
-        cluster_span = max(0.0, cluster_end - cluster_start)
-        prev_gap = (
-            cluster_start
-            if cluster[0] == 0
-            else max(0.0, cluster_start - float(words[cluster[0] - 1].end_sec))
-        )
-        next_gap = (
-            max(0.0, duration_sec - cluster_end)
-            if cluster[-1] == len(words) - 1
-            else max(0.0, float(words[cluster[-1] + 1].start_sec) - cluster_end)
-        )
-        at_edge = (
-            cluster_start <= edge_window_sec
-            or (duration_sec - cluster_end) <= edge_window_sec
-        )
-        surrounded_by_gap = prev_gap >= boundary_gap_sec or next_gap >= boundary_gap_sec
-        validator_nearby = any(
-            (cluster_start - time_pad_sec) <= midpoint <= (cluster_end + time_pad_sec)
-            for midpoint in validator_midpoints
-        )
-
-        if (
-            len(cluster) <= max_cluster_words
-            and cluster_span <= max_cluster_span_sec
-            and (at_edge or surrounded_by_gap or not validator_nearby)
-        ):
-            drop_indices.update(cluster)
-
-        index = next_index
-
-    if not drop_indices:
-        return words
-
-    filtered = [word for idx, word in enumerate(words) if idx not in drop_indices]
-    return filtered if filtered else words

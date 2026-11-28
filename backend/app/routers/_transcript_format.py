@@ -327,10 +327,21 @@ def _romanization_status(words: list[TranscriptWord]) -> str:
     return "ready"
 
 
+def _letter_count(text: str) -> int:
+    return sum(1 for char in text if char.isalnum())
+
+
 def _local_word_rate(
-    ordered: list[TranscriptWordPayload], index: int, window: int = 5
+    ordered: list[TranscriptWordPayload],
+    index: int,
+    window: int = 5,
+    *,
+    by_letters: bool = False,
 ) -> float | None:
     """Fastest words-per-second among the windows containing ``index``.
+
+    With ``by_letters`` the rate is letters per second instead, which does not
+    punish runs of short words ("I want you to know") that are naturally quick.
 
     Measured over a window rather than a single word because one crushed
     timestamp is a glitch, while a sustained burst is a hallucination. All
@@ -349,7 +360,12 @@ def _local_word_rate(
         )
         if span <= 0:
             return float("inf")
-        fastest = max(fastest, window / span)
+        amount = (
+            sum(_letter_count(word.text) for word in ordered[start : start + window])
+            if by_letters
+            else window
+        )
+        fastest = max(fastest, amount / span)
     return fastest or None
 
 
@@ -360,8 +376,13 @@ def _annotate_word_quality(
         return []
 
     trusted_min_score = _env_float("TRANSCRIPT_TRUSTED_MIN_SCORE", 0.72, 0.0)
-    impossible_rate = _env_float("TRANSCRIBE_MAX_WORDS_PER_SEC", 9.0, 1.0)
-    implausible_rate = _env_float("TRANSCRIPT_IMPLAUSIBLE_WORDS_PER_SEC", 7.0, 1.0)
+    impossible_rate = _env_float("TRANSCRIBE_MAX_WORDS_PER_SEC", 15.0, 1.0)
+    # Measured: the fastest real speech (Brad Pitt, "I've got to add this") is
+    # ~38 letters/sec; a Whisper hallucination burst runs ~210. Words/sec with
+    # a 7.0 bar flagged ordinary short-word phrases ("I want you to know").
+    implausible_letter_rate = _env_float(
+        "TRANSCRIPT_IMPLAUSIBLE_LETTERS_PER_SEC", 60.0, 1.0
+    )
     weak_gap_sec = _env_float(
         "TRANSCRIPT_WEAK_REGION_GAP_SEC",
         max(1.4, min(2.8, duration_sec * 0.035 + 0.6)),
@@ -404,11 +425,11 @@ def _annotate_word_quality(
         # including hallucinated bursts of 50 words/sec. Fall back to a signal
         # that is always available: how fast the words claim to arrive.
         local_rate = _local_word_rate(ordered, index)
-        if local_rate is not None:
-            if local_rate > impossible_rate:
-                score = min(score, 0.25)
-            elif local_rate > implausible_rate:
-                score = min(score, 0.55)
+        local_letter_rate = _local_word_rate(ordered, index, by_letters=True)
+        if local_rate is not None and local_rate > impossible_rate:
+            score = min(score, 0.25)
+        elif local_letter_rate is not None and local_letter_rate > implausible_letter_rate:
+            score = min(score, 0.55)
 
         if confidence is not None:
             if confidence < 0.30:

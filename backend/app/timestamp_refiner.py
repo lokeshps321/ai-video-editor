@@ -375,8 +375,18 @@ def refine_word_timestamps_batch(
     refined_words = []
     total_offset = 0.0
     refined_count = 0
+    # Each word snaps to the nearest energy onset on its own, so two close words
+    # can land on the same onset or cross over, which reorders them downstream.
+    # A snap is only kept if the word still starts after the previous one.
+    min_gap_sec = 0.02
+    prev_start = float("-inf")
     
-    for word in words_to_refine:
+    for index, word in enumerate(words_to_refine):
+        next_start = (
+            float(words_to_refine[index + 1].start_sec)
+            if index + 1 < len(words_to_refine)
+            else float("inf")
+        )
         new_start = word.start_sec
         new_end   = word.end_sec
         method    = "none"
@@ -390,7 +400,11 @@ def refine_word_timestamps_batch(
             )
             if onset is not None:
                 shift = onset - word.start_sec
-                if abs(shift) <= max_shift:
+                if (
+                    abs(shift) <= max_shift
+                    and onset >= prev_start + min_gap_sec
+                    and onset <= next_start - min_gap_sec
+                ):
                     new_start = onset
                     method = "energy"
 
@@ -408,8 +422,9 @@ def refine_word_timestamps_batch(
 
         # Strategy 2: Confidence-based offset (fallback for low-confidence words)
         if method == "none" and conf_enabled and word.confidence is not None:
-            if word.confidence < conf_threshold:
-                new_start = word.start_sec + conf_offset
+            shifted = word.start_sec + conf_offset
+            if word.confidence < conf_threshold and shifted <= next_start - min_gap_sec:
+                new_start = shifted
                 method = "confidence"
 
         if method != "none" or new_end != word.end_sec:
@@ -427,6 +442,7 @@ def refine_word_timestamps_batch(
             refined_word = word
 
         refined_words.append(refined_word)
+        prev_start = float(refined_word.start_sec)
     
     refined_words.extend(remaining)
     

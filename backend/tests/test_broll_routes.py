@@ -1144,3 +1144,12 @@ def test_broll_single_asset_no_external_keys_config(
         slots = suggest_res.json()["slots"]
         assert slots
         assert all(len(slot["candidates"]) <= 2 for slot in slots)
+
+
+def test_extract_concepts_keeps_indic_words_whole() -> None:
+    from app.routers.broll import _extract_concepts
+
+    concept, tokens = _extract_concepts("ಬಿಸಿಲು ಕುದುರೆಯೊಂದು ಎದೆಯಿಂದ ಓಡಿದಂತೆ")
+    assert "ಬಿಸಿಲು" in tokens
+    assert "ಕುದುರೆಯೊಂದು" in tokens
+    assert concept != "general scene"

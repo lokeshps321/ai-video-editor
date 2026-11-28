@@ -313,3 +313,28 @@ def test_isolation_failure_detail_is_cleared_between_runs():
     ts._set_vocal_isolation_status("unavailable")
     second = ts.consume_vocal_isolation_warning() or ""
     assert "boom" not in second
+
+
+def test_quality_scoring_trusts_quick_short_word_speech():
+    """Real speech from the Brad Pitt SAG transcript: ~10 words/sec but only
+    ~28 letters/sec. Words-per-second alone flagged these as weak."""
+    from app.routers._transcript_format import _annotate_word_quality
+
+    words = _build(
+        [
+            ("I", 52.86, 52.90),
+            ("want", 52.90, 53.03),
+            ("you", 53.04, 53.07),
+            ("to", 53.08, 53.17),
+            ("know", 53.18, 53.37),
+            ("I", 53.37, 53.81),
+            ("watch", 53.82, 53.98),
+            ("everything.", 53.99, 54.82),
+        ]
+    )
+
+    annotated = _annotate_word_quality(words, 60.0)
+
+    assert all(w.quality_label == "trusted" for w in annotated), [
+        (w.text, w.quality_score) for w in annotated
+    ]

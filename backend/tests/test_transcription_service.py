@@ -425,153 +425,6 @@ def test_trim_song_mode_to_manual_lyrics_span_drops_nonmanual_edges() -> None:
     assert trimmed.text == "As I walk"
 
 
-def test_stabilize_song_words_with_validator_drops_short_unsupported_clusters() -> None:
-    primary_words = [
-        TranscriptWordPayload(id="1", text="we", start_sec=0.10, end_sec=0.20),
-        TranscriptWordPayload(id="2", text="ride", start_sec=0.21, end_sec=0.33),
-        TranscriptWordPayload(id="3", text="fast", start_sec=0.34, end_sec=0.48),
-        TranscriptWordPayload(id="4", text="check", start_sec=9.60, end_sec=9.76),
-        TranscriptWordPayload(id="5", text="latest", start_sec=9.77, end_sec=9.98),
-        TranscriptWordPayload(id="6", text="thank", start_sec=10.10, end_sec=10.24),
-        TranscriptWordPayload(id="7", text="you", start_sec=10.25, end_sec=10.36),
-        TranscriptWordPayload(id="8", text="for", start_sec=10.37, end_sec=10.46),
-        TranscriptWordPayload(id="9", text="watching", start_sec=10.47, end_sec=10.70),
-    ]
-    validator_words = [
-        TranscriptWordPayload(id="v1", text="we", start_sec=0.10, end_sec=0.20),
-        TranscriptWordPayload(id="v2", text="ride", start_sec=0.21, end_sec=0.33),
-        TranscriptWordPayload(id="v3", text="fast", start_sec=0.34, end_sec=0.48),
-    ]
-
-    result = ts._stabilize_song_words_with_validator(
-        primary_words, validator_words, 11.0
-    )
-    assert [word.text for word in result] == ["we", "ride", "fast"]
-
-
-def test_stabilize_song_transcript_uses_local_validator_in_song_mode(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    payload = TranscriptPayload(
-        source="groq",
-        language="en",
-        text="we ride fast check latest thank you for watching",
-        words=[
-            TranscriptWordPayload(id="1", text="we", start_sec=0.10, end_sec=0.20),
-            TranscriptWordPayload(id="2", text="ride", start_sec=0.21, end_sec=0.33),
-            TranscriptWordPayload(id="3", text="fast", start_sec=0.34, end_sec=0.48),
-            TranscriptWordPayload(id="4", text="check", start_sec=9.60, end_sec=9.76),
-            TranscriptWordPayload(id="5", text="latest", start_sec=9.77, end_sec=9.98),
-            TranscriptWordPayload(id="6", text="thank", start_sec=10.10, end_sec=10.24),
-            TranscriptWordPayload(id="7", text="you", start_sec=10.25, end_sec=10.36),
-            TranscriptWordPayload(id="8", text="for", start_sec=10.37, end_sec=10.46),
-            TranscriptWordPayload(
-                id="9", text="watching", start_sec=10.47, end_sec=10.70
-            ),
-        ],
-        is_mock=False,
-    )
-    validator = TranscriptPayload(
-        source="faster_whisper",
-        language="en",
-        text="we ride fast",
-        words=[
-            TranscriptWordPayload(
-                id="v1", text="we", start_sec=0.10, end_sec=0.20, confidence=0.94
-            ),
-            TranscriptWordPayload(
-                id="v2", text="ride", start_sec=0.21, end_sec=0.33, confidence=0.94
-            ),
-            TranscriptWordPayload(
-                id="v3", text="fast", start_sec=0.34, end_sec=0.48, confidence=0.94
-            ),
-        ],
-        is_mock=False,
-    )
-
-    monkeypatch.setattr(
-        ts, "_build_from_faster_whisper", lambda *args, **kwargs: validator
-    )
-    previous_mode = getattr(ts._TRANSCRIPTION_RUNTIME, "mode", None)
-    ts._TRANSCRIPTION_RUNTIME.mode = "song"
-    try:
-        result = ts.stabilize_song_transcript(
-            payload,
-            path="/tmp/fake.wav",
-            duration_sec=11.0,
-        )
-    finally:
-        ts._TRANSCRIPTION_RUNTIME.mode = previous_mode
-
-    assert result.source == "groq_validated"
-    assert [word.text for word in result.words] == ["we", "ride", "fast"]
-
-
-def test_generate_transcript_retries_low_coverage(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("TRANSCRIBE_MODEL", "base.en")
-    monkeypatch.setenv("TRANSCRIBE_RETRY_MODEL", "medium")
-    monkeypatch.setenv("TRANSCRIBE_ENABLE_QUALITY_RETRY", "true")
-    monkeypatch.setenv("TRANSCRIBE_MIN_WORDS_PER_SEC", "0.45")
-    monkeypatch.setenv("TRANSCRIBE_RETRY_MIN_DURATION_SEC", "0")
-
-    calls: list[tuple[str | None, int | None, bool | None]] = []
-
-    def fake_build(
-        _path: str,
-        _duration: float,
-        *,
-        model_name: str | None = None,
-        beam_size: int | None = None,
-        force_vad_filter: bool | None = None,
-    ) -> TranscriptPayload | None:
-        calls.append((model_name, beam_size, force_vad_filter))
-        if len(calls) == 1:
-            return _payload(10)
-        return _payload(180)
-
-    monkeypatch.setattr(ts, "_build_from_faster_whisper", fake_build)
-
-    result = ts.generate_transcript("sample.mp4", 240.0)
-    assert len(result.words) == 180
-    assert len(calls) == 2
-    assert calls[0][0] == "base.en"
-    assert calls[1][0] == "medium"
-    assert calls[1][2] is False
-
-
-def test_generate_transcript_retry_when_primary_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("TRANSCRIBE_MODEL", "base.en")
-    monkeypatch.setenv("TRANSCRIBE_RETRY_MODEL", "medium")
-    monkeypatch.setenv("TRANSCRIBE_ENABLE_QUALITY_RETRY", "true")
-    monkeypatch.setenv("TRANSCRIBE_RETRY_MIN_DURATION_SEC", "0")
-
-    calls: list[str | None] = []
-
-    def fake_build(
-        _path: str,
-        _duration: float,
-        *,
-        model_name: str | None = None,
-        beam_size: int | None = None,
-        force_vad_filter: bool | None = None,
-    ) -> TranscriptPayload | None:
-        calls.append(model_name)
-        if len(calls) == 1:
-            return None
-        return _payload(90)
-
-    monkeypatch.setattr(ts, "_build_from_faster_whisper", fake_build)
-
-    result = ts.generate_transcript("sample.mp4", 120.0)
-    assert result.is_mock is False
-    assert len(result.words) == 90
-    assert calls == ["base.en", "medium"]
-
-
 def test_generate_transcript_retries_groq_on_long_gap(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -613,9 +466,6 @@ def test_generate_transcript_retries_groq_on_long_gap(
         )
 
     monkeypatch.setattr(ts, "_build_from_groq", fake_groq)
-    monkeypatch.setattr(
-        ts, "_build_from_faster_whisper", lambda *_args, **_kwargs: _payload(3)
-    )
 
     result = ts.generate_transcript("sample.mp4", 60.0)
     assert len(result.words) == 6
@@ -681,9 +531,6 @@ def test_generate_transcript_groq_gap_fill_preserves_primary_dialogue(
         return _payload_with_entries(retry_entries, source="groq")
 
     monkeypatch.setattr(ts, "_build_from_groq", fake_groq)
-    monkeypatch.setattr(
-        ts, "_build_from_faster_whisper", lambda *_args, **_kwargs: _payload(3)
-    )
 
     result = ts.generate_transcript("sample.mp4", 20.0)
     words_lower = [word.text.lower() for word in result.words]
@@ -749,9 +596,6 @@ def test_generate_transcript_uses_retry_prompt_for_groq_retry(
         )
 
     monkeypatch.setattr(ts, "_build_from_groq", fake_groq)
-    monkeypatch.setattr(
-        ts, "_build_from_faster_whisper", lambda *_args, **_kwargs: _payload(3)
-    )
 
     ts.generate_transcript("sample.mp4", 20.0)
     assert seen_calls[0] == ("whisper-large-v3", None)
@@ -815,9 +659,6 @@ def test_generate_transcript_groq_retry_falls_back_to_no_prompt(
         )
 
     monkeypatch.setattr(ts, "_build_from_groq", fake_groq)
-    monkeypatch.setattr(
-        ts, "_build_from_faster_whisper", lambda *_args, **_kwargs: _payload(3)
-    )
 
     result = ts.generate_transcript("sample.mp4", 20.0)
     words_lower = [word.text.lower() for word in result.words]
@@ -883,9 +724,6 @@ def test_generate_transcript_retries_groq_on_sparse_window(
         return _payload_with_entries(retry_entries, source="groq")
 
     monkeypatch.setattr(ts, "_build_from_groq", fake_groq)
-    monkeypatch.setattr(
-        ts, "_build_from_faster_whisper", lambda *_args, **_kwargs: _payload(3)
-    )
 
     result = ts.generate_transcript("sample.mp4", 80.0)
     words_lower = [word.text.lower() for word in result.words]
@@ -937,9 +775,6 @@ def test_generate_transcript_accepts_gap_fill_when_added_words_are_meaningful(
         return _payload_with_entries(retry_entries, source="groq")
 
     monkeypatch.setattr(ts, "_build_from_groq", fake_groq)
-    monkeypatch.setattr(
-        ts, "_build_from_faster_whisper", lambda *_args, **_kwargs: _payload(3)
-    )
 
     result = ts.generate_transcript("sample.mp4", 70.0)
     words_lower = [word.text.lower() for word in result.words]
@@ -976,9 +811,6 @@ def test_generate_transcript_song_mode_skips_groq_rescue_gap_fill(
     rescue_called: list[bool] = []
 
     monkeypatch.setattr(ts, "_build_from_groq", lambda *_args, **_kwargs: primary)
-    monkeypatch.setattr(
-        ts, "_build_from_faster_whisper", lambda *_args, **_kwargs: _payload(3)
-    )
 
     def fake_rescue(*_args, **_kwargs):
         rescue_called.append(True)
@@ -1082,9 +914,6 @@ def test_generate_transcript_speech_profile_disables_lyric_retry_prompt(
         )
 
     monkeypatch.setattr(ts, "_build_from_groq", fake_groq)
-    monkeypatch.setattr(
-        ts, "_build_from_faster_whisper", lambda *_args, **_kwargs: _payload(3)
-    )
 
     ts.generate_transcript("sample.mp4", 20.0)
     assert seen_calls == [
@@ -1139,9 +968,6 @@ def test_generate_transcript_music_profile_uses_lyric_prompt_by_default(
         )
 
     monkeypatch.setattr(ts, "_build_from_groq", fake_groq)
-    monkeypatch.setattr(
-        ts, "_build_from_faster_whisper", lambda *_args, **_kwargs: _payload(3)
-    )
 
     # Language is auto-detect here, so the built-in *English* lyric prompt must
     # NOT be sent: Whisper treats `prompt` as a decoder prefix, and English
@@ -1239,9 +1065,6 @@ def test_generate_transcript_uses_gap_rescue_when_unresolved(
 
     monkeypatch.setattr(ts, "_build_from_groq", fake_groq)
     monkeypatch.setattr(ts, "_rescue_groq_gaps", fake_rescue)
-    monkeypatch.setattr(
-        ts, "_build_from_faster_whisper", lambda *_args, **_kwargs: _payload(3)
-    )
 
     result = ts.generate_transcript("sample.mp4", 20.0)
     assert calls == ["whisper-large-v3", "whisper-large-v3-turbo"]
@@ -1299,9 +1122,6 @@ def test_generate_transcript_skips_gap_rescue_for_speech_profile(
 
     monkeypatch.setattr(ts, "_build_from_groq", fake_groq)
     monkeypatch.setattr(ts, "_rescue_groq_gaps", fake_rescue)
-    monkeypatch.setattr(
-        ts, "_build_from_faster_whisper", lambda *_args, **_kwargs: _payload(3)
-    )
 
     ts.generate_transcript("sample.mp4", 20.0)
     assert rescue_called is False
@@ -2126,128 +1946,6 @@ def test_rescue_groq_gaps_filters_non_latin_tokens_for_latin_primary(
     assert "line" in lowered
 
 
-def test_generate_transcript_keeps_primary_if_retry_not_better(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("TRANSCRIBE_MODEL", "base.en")
-    monkeypatch.setenv("TRANSCRIBE_RETRY_MODEL", "medium")
-    monkeypatch.setenv("TRANSCRIBE_ENABLE_QUALITY_RETRY", "true")
-    monkeypatch.setenv("TRANSCRIBE_MIN_WORDS_PER_SEC", "0.8")
-    monkeypatch.setenv("TRANSCRIBE_RETRY_MIN_DURATION_SEC", "0")
-
-    def fake_build(
-        _path: str,
-        _duration: float,
-        *,
-        model_name: str | None = None,
-        beam_size: int | None = None,
-        force_vad_filter: bool | None = None,
-    ) -> TranscriptPayload | None:
-        if model_name == "base.en":
-            return _payload(150)
-        return _payload(120)
-
-    monkeypatch.setattr(ts, "_build_from_faster_whisper", fake_build)
-
-    result = ts.generate_transcript("sample.mp4", 240.0)
-    assert len(result.words) == 150
-
-
-def test_generate_transcript_skips_retry_for_short_duration(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("TRANSCRIBE_MODEL", "base.en")
-    monkeypatch.setenv("TRANSCRIBE_RETRY_MODEL", "medium")
-    monkeypatch.setenv("TRANSCRIBE_ENABLE_QUALITY_RETRY", "true")
-    monkeypatch.setenv("TRANSCRIBE_MIN_WORDS_PER_SEC", "0.45")
-    monkeypatch.setenv("TRANSCRIBE_RETRY_MIN_DURATION_SEC", "120")
-
-    calls: list[str | None] = []
-
-    def fake_build(
-        _path: str,
-        _duration: float,
-        *,
-        model_name: str | None = None,
-        beam_size: int | None = None,
-        force_vad_filter: bool | None = None,
-    ) -> TranscriptPayload | None:
-        calls.append(model_name)
-        return _payload(3)
-
-    monkeypatch.setattr(ts, "_build_from_faster_whisper", fake_build)
-
-    result = ts.generate_transcript("sample.mp4", 6.0)
-    assert len(result.words) == 3
-    assert calls == ["base.en"]
-
-
-def test_generate_transcript_song_mode_skips_profile_resolution_and_disables_vad(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("TRANSCRIBE_MODEL", "base.en")
-    monkeypatch.setenv("TRANSCRIBE_ENABLE_QUALITY_RETRY", "false")
-
-    seen_force_vad: list[bool | None] = []
-
-    def fail_profile(*_args, **_kwargs):
-        raise AssertionError("song mode should not run auto profile resolution")
-
-    def fake_build(
-        _path: str,
-        _duration: float,
-        *,
-        model_name: str | None = None,
-        beam_size: int | None = None,
-        force_vad_filter: bool | None = None,
-    ) -> TranscriptPayload | None:
-        del _path, _duration, model_name, beam_size
-        seen_force_vad.append(force_vad_filter)
-        return _payload(24)
-
-    monkeypatch.setattr(ts, "_resolve_transcription_profile", fail_profile)
-    monkeypatch.setattr(ts, "_build_from_faster_whisper", fake_build)
-
-    result = ts.generate_transcript("sample.mp4", 18.0, mode="song")
-    assert len(result.words) == 24
-    assert seen_force_vad == [False]
-
-
-def test_generate_transcript_speed_optimized_skips_local_quality_retry(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("TRANSCRIBE_MODEL", "base.en")
-    monkeypatch.setenv("TRANSCRIBE_RETRY_MODEL", "medium")
-    monkeypatch.setenv("TRANSCRIBE_ENABLE_QUALITY_RETRY", "true")
-    monkeypatch.setenv("TRANSCRIBE_MIN_WORDS_PER_SEC", "0.8")
-    monkeypatch.setenv("TRANSCRIBE_RETRY_MIN_DURATION_SEC", "0")
-
-    calls: list[str | None] = []
-
-    def fake_build(
-        _path: str,
-        _duration: float,
-        *,
-        model_name: str | None = None,
-        beam_size: int | None = None,
-        force_vad_filter: bool | None = None,
-    ) -> TranscriptPayload | None:
-        del _path, _duration, beam_size, force_vad_filter
-        calls.append(model_name)
-        return _payload(3)
-
-    monkeypatch.setattr(ts, "_build_from_faster_whisper", fake_build)
-
-    result = ts.generate_transcript(
-        "sample.mp4",
-        30.0,
-        mode="auto",
-        optimize_for_speed=True,
-    )
-    assert len(result.words) == 3
-    assert calls == ["base.en"]
-
-
 def test_generate_transcript_raises_when_mock_disabled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2255,11 +1953,8 @@ def test_generate_transcript_raises_when_mock_disabled(
     monkeypatch.setenv("TRANSCRIBE_RETRY_MODEL", "large-v3")
     monkeypatch.setenv("TRANSCRIBE_ENABLE_QUALITY_RETRY", "false")
     monkeypatch.setenv("TRANSCRIBE_ALLOW_MOCK_FALLBACK", "false")
-    monkeypatch.setattr(
-        ts, "_build_from_faster_whisper", lambda *_args, **_kwargs: None
-    )
 
-    with pytest.raises(RuntimeError, match="Transcription failed"):
+    with pytest.raises(RuntimeError, match="(?i)transcription failed"):
         ts.generate_transcript("missing.mp4", 12.0)
 
 
@@ -2270,11 +1965,8 @@ def test_generate_transcript_disables_mock_fallback_by_default(
     monkeypatch.setenv("TRANSCRIBE_RETRY_MODEL", "large-v3")
     monkeypatch.setenv("TRANSCRIBE_ENABLE_QUALITY_RETRY", "false")
     monkeypatch.delenv("TRANSCRIBE_ALLOW_MOCK_FALLBACK", raising=False)
-    monkeypatch.setattr(
-        ts, "_build_from_faster_whisper", lambda *_args, **_kwargs: None
-    )
 
-    with pytest.raises(RuntimeError, match="Transcription failed"):
+    with pytest.raises(RuntimeError, match="(?i)transcription failed"):
         ts.generate_transcript("missing.mp4", 12.0)
 
 
@@ -2342,30 +2034,6 @@ def test_sarvam_timestamp_offset_uses_song_value_for_music_profile(
     assert ts._sarvam_timestamp_offset_sec() == pytest.approx(-0.10)
     monkeypatch.setattr(ts, "_runtime_profile", lambda: "speech")
     assert ts._sarvam_timestamp_offset_sec() == pytest.approx(-0.06)
-
-
-def test_resolve_device_and_compute_type_auto_cpu(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("TRANSCRIBE_DEVICE", "auto")
-    monkeypatch.setenv("TRANSCRIBE_COMPUTE_TYPE", "auto")
-    monkeypatch.setenv("TRANSCRIBE_COMPUTE_TYPE_CPU", "int8")
-    monkeypatch.setattr(ts, "_gpu_available", lambda: False)
-    device, compute_type = ts._resolve_device_and_compute_type()
-    assert device == "cpu"
-    assert compute_type == "int8"
-
-
-def test_resolve_device_and_compute_type_auto_cuda(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("TRANSCRIBE_DEVICE", "auto")
-    monkeypatch.setenv("TRANSCRIBE_COMPUTE_TYPE", "auto")
-    monkeypatch.setenv("TRANSCRIBE_COMPUTE_TYPE_CUDA", "float16")
-    monkeypatch.setattr(ts, "_gpu_available", lambda: True)
-    device, compute_type = ts._resolve_device_and_compute_type()
-    assert device == "cuda"
-    assert compute_type == "float16"
 
 
 def test_extract_audio_for_cloud_uses_isolated_vocals_when_available(
@@ -2605,6 +2273,9 @@ def test_prepare_vocal_isolation_source_dispatches_alias_backends(
 ) -> None:
     monkeypatch.setenv("TRANSCRIBE_VOCAL_ISOLATION_ENABLED", "true")
     monkeypatch.setenv("TRANSCRIBE_VOCAL_ISOLATION_HIGH_QUALITY", "false")
+    # About backend dispatch: without this the second call reuses the stem the
+    # first call cached and never dispatches.
+    monkeypatch.setenv("TRANSCRIBE_VOCAL_ISOLATION_CACHE", "false")
     source = tmp_path / "source.wav"
     source.write_bytes(b"audio")
     command_out = tmp_path / "command.wav"
@@ -3395,3 +3066,73 @@ def test_latin_music_rerun_still_probes_english_for_latin_language(
     seen = _run_latin_music_rerun(monkeypatch, "German")
 
     assert "en" in seen, seen
+
+
+def test_separator_env_drops_primed_venv_cuda_library_paths() -> None:
+    import sys
+    from pathlib import Path
+
+    from app.transcription_service import _strip_primed_cuda_library_paths
+
+    venv_nvidia = Path(sys.prefix) / "lib" / "python3.10" / "site-packages" / "nvidia"
+    ld_path = ":".join(
+        [
+            str(venv_nvidia / "cuda_runtime" / "lib"),
+            str(venv_nvidia / "cublas" / "lib"),
+            "/usr/local/cuda/lib64",
+        ]
+    )
+
+    assert _strip_primed_cuda_library_paths(ld_path) == "/usr/local/cuda/lib64"
+    assert _strip_primed_cuda_library_paths("") == ""
+
+
+def test_transcription_is_cloud_only() -> None:
+    """Speech recognition runs only on cloud APIs (Groq Whisper, Sarvam).
+
+    Local engines were removed on purpose: an English-only local model was
+    deleting real words from non-English songs, and loading it injected CUDA
+    libraries that broke GPU vocal isolation. Keep them out.
+    """
+    import re
+
+    app_dir = Path(ts.__file__).resolve().parent
+    local_asr = re.compile(r"^\s*(from|import)\s+(faster_whisper|ctranslate2|whisper)\b", re.M)
+    offenders = [
+        str(path.relative_to(app_dir))
+        for path in app_dir.rglob("*.py")
+        if local_asr.search(path.read_text(encoding="utf-8"))
+    ]
+    assert offenders == []
+    assert not hasattr(ts, "_build_from_faster_whisper")
+
+
+def test_isolated_vocals_are_cached_and_reused(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Regenerating reuses the stem, and forced alignment can find it after
+    the job's temporary stem is gone."""
+    monkeypatch.setenv("TRANSCRIBE_VOCAL_ISOLATION_ENABLED", "true")
+    monkeypatch.setenv("TRANSCRIBE_VOCAL_ISOLATION_HIGH_QUALITY", "false")
+    monkeypatch.setenv("TRANSCRIBE_VOCAL_ISOLATION_BACKEND", "bs-roformer")
+    source = tmp_path / "song.mp4"
+    source.write_bytes(b"video")
+    separated = tmp_path / "separated.wav"
+    separated.write_bytes(b"vocals")
+    calls: list[str] = []
+
+    def fake_command(_path: str, *, backend: str) -> tuple[str, Path | None]:
+        calls.append(backend)
+        return (str(separated), None)
+
+    monkeypatch.setattr(ts, "_prepare_vocal_stem_with_command", fake_command)
+
+    ts._prepare_vocal_isolation_source(str(source))
+    cached = ts.cached_vocal_stem_path(str(source))
+    assert cached == tmp_path / "song_vocals.wav"
+    assert cached.read_bytes() == b"vocals"
+
+    reused, _cleanup = ts._prepare_vocal_isolation_source(str(source))
+    assert reused == str(cached)
+    assert calls == ["bs_roformer"]
+

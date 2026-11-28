@@ -249,6 +249,9 @@ class MediaUploadResponse(BaseModel):
     filename: str
     storage_path: str
     duration_sec: Optional[float]
+    # Set for clips imported from stock search (e.g. "pexels_video"); None for
+    # the user's own uploads.
+    source_type: Optional[str] = None
 
 
 class TranscriptWord(BaseModel):

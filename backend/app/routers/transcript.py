@@ -52,7 +52,10 @@ from ..jobs import (
     get_latest_job_event,
     set_job_status,
 )
+from ..forced_alignment_service import maybe_align_word_timing, needs_forced_alignment
 from ..lyrics_reference_service import (
+    fetch_lyrics_reference,
+    language_from_lyrics,
     looks_like_duet_media,
     looks_like_song_media,
     maybe_apply_reference_lyrics,
@@ -90,7 +93,6 @@ from ..transcription_service import (
     generate_transcript,
     infer_source_pass,
     sanitize_transcript_words,
-    stabilize_song_transcript,
     trim_song_mode_to_manual_lyrics_span,
     trim_songlike_tail_hallucination,
 )
@@ -1688,6 +1690,9 @@ def _refresh_reference_lyrics_on_reused_transcript(
         payload,
         filename=lyrics_filename,
         duration_sec=duration_sec,
+        report=(lambda message: progress_callback(79, message))
+        if progress_callback
+        else None,
     )
     logger.info(
         "⏱️ TIMING: Reused transcript lyrics matching took %.1fs",
@@ -2466,6 +2471,22 @@ def _generate_transcript_response(
         strategy = _resolve_transcript_generation_strategy(
             duration_sec, transcript_mode, song_like_media=song_like_media
         )
+        # Auto language on songs: Sarvam/Groq guess from sung audio and can be
+        # wrong (a Kannada song came back as Telugu, too thin to keep). The
+        # song's lyrics are written in its language's script, so read it there.
+        recognition_language = payload.language
+        if not recognition_language and (
+            song_like_media or has_source_title or strategy.mode == "song"
+        ):
+            lyrics_language = language_from_lyrics(
+                fetch_lyrics_reference(lyrics_filename, duration_sec)
+            )
+            if lyrics_language:
+                recognition_language = lyrics_language
+                if progress_callback:
+                    progress_callback(
+                        9, f"Song language from its lyrics: {lyrics_language}"
+                    )
         configured_fast_mode = _env_bool("TRANSCRIBE_FAST_MODE", False)
         requested_speed = (getattr(payload, "speed", None) or "normal").strip().lower()
         ui_fast_mode = requested_speed == "fast"
@@ -2496,7 +2517,7 @@ def _generate_transcript_response(
                     transcript_payload = _call_generate_transcript_payload_chunked_compatible(
                         source_path,
                         duration_sec,
-                        language_hint=payload.language,
+                        language_hint=recognition_language,
                         allow_mock_fallback=_env_bool(
                             "TRANSCRIBE_ALLOW_MOCK_FALLBACK", False
                         ),
@@ -2573,6 +2594,9 @@ def _generate_transcript_response(
                 transcript_payload,
                 filename=lyrics_filename,
                 duration_sec=duration_sec,
+                report=(lambda message: progress_callback(79, message))
+                if progress_callback
+                else None,
             )
         _t_lyrics_elapsed = time.monotonic() - _t_lyrics_start
         logger.info("⏱️ TIMING: Lyrics reference matching took %.1fs", _t_lyrics_elapsed)
@@ -2590,18 +2614,32 @@ def _generate_transcript_response(
             transcript_payload = trim_song_mode_to_manual_lyrics_span(
                 transcript_payload
             )
+
+        # --- Word timing by forced alignment (Sarvam / synced-lyrics words) ---
+        # Those words carry window- or line-level guesses, not measured times.
+        word_timing_aligned = False
+        if needs_forced_alignment(transcript_payload):
             if progress_callback:
-                progress_callback(84, "Validating sung words")
-            transcript_payload = stabilize_song_transcript(
+                progress_callback(86, "Aligning word timing to the audio")
+            _t_align_start = time.monotonic()
+            aligned_payload = maybe_align_word_timing(
                 transcript_payload,
-                path=source_path,
+                media_path=source_path,
                 duration_sec=duration_sec,
+            )
+            word_timing_aligned = aligned_payload is not transcript_payload
+            transcript_payload = aligned_payload
+            logger.info(
+                "⏱️ TIMING: Forced alignment took %.1fs (applied=%s)",
+                time.monotonic() - _t_align_start,
+                word_timing_aligned,
             )
 
         # --- Per-word timestamp refinement (energy-based onset detection) ---
         if (
             transcript_payload.words
             and not transcript_payload.is_mock
+            and not word_timing_aligned
             and not strategy.skip_timestamp_refinement
             and _env_bool("TRANSCRIBE_TIMESTAMP_REFINEMENT_ENABLED", True)
         ):

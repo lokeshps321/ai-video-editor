@@ -363,3 +363,53 @@ def test_apify_streamers_payload_uses_kv_store() -> None:
     )
     assert payload["storeInKVStore"] is True
     assert payload["videos"][0]["url"].endswith("abc")
+
+
+def test_ytdlp_403_is_not_misreported_as_sign_in() -> None:
+    """'Downloading webpage' contains "age"; that used to trigger the cookie hint."""
+    message = ingest_service._ytdlp_failure_message(
+        "[youtube] abc: Downloading webpage\n"
+        "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+    )
+    assert "sign in" not in message.lower()
+    assert "HTTP 403" in message
+
+
+def test_ytdlp_age_gate_still_gets_cookie_hint() -> None:
+    message = ingest_service._ytdlp_failure_message(
+        "ERROR: [youtube] abc: Sign in to confirm your age. "
+        "This video may be inappropriate for some users."
+    )
+    assert "YTDLP_COOKIES_FILE" in message
+
+
+def test_ytdlp_retries_after_mid_download_403(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    runs: list[int] = []
+
+    class FlakyPopen(_FakePopen):
+        def __init__(self, command: list[str], **kwargs) -> None:
+            runs.append(1)
+            super().__init__(command, **kwargs)
+            if len(runs) == 1:
+                for leftover in (tmp_path / "project-1").glob("*.mp4"):
+                    leftover.unlink()
+                self.stdout = iter(
+                    [
+                        "[download]  17.4% of 112.91MiB at 4.49MiB/s ETA 00:20\n",
+                        "ERROR: unable to download video data: HTTP Error 403: Forbidden\n",
+                    ]
+                )
+                self._returncode = 1
+
+    monkeypatch.setattr(storage, "upload_root", tmp_path)
+    monkeypatch.setattr(ingest_service.shutil, "which", lambda _: "/usr/bin/tool")
+    monkeypatch.setattr(ingest_service.subprocess, "Popen", FlakyPopen)
+
+    absolute_path, _, _ = ingest_service.download_video_with_ytdlp(
+        "https://example.com/video", "project-1"
+    )
+
+    assert len(runs) == 2
+    assert Path(absolute_path).exists()

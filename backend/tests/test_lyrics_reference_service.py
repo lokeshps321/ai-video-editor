@@ -788,3 +788,310 @@ def test_snap_synced_line_start_ignores_tiny_and_huge_drift() -> None:
         start_word_idx=0,
     )
     assert abs(start - 10.0) < 1e-6
+
+
+def test_parse_track_hints_strips_downloader_site_tags() -> None:
+    for filename in (
+        "vidssave.com Queen - We Will Rock You (Official Video) 360p.mp4",
+        "y2mate.com - Queen - We Will Rock You_360p.mp4",
+        "Queen - We Will Rock You (Official Video) [vidssave.com].mp4",
+    ):
+        assert parse_track_hints(filename) == (
+            "Queen",
+            "We Will Rock You",
+            "Queen We Will Rock You",
+        ), filename
+
+
+def test_fetch_lyrics_reference_falls_back_to_track_only_query(monkeypatch) -> None:
+    from urllib.parse import parse_qs, urlparse
+
+    from app import lyrics_reference_service as service
+
+    hit = {
+        "trackName": "We Will Rock You",
+        "artistName": "Queen",
+        "duration": 134.0,
+        "plainLyrics": " ".join(["buddy you're a boy make a big noise"] * 8),
+        "syncedLyrics": "",
+    }
+    seen: list[dict[str, list[str]]] = []
+
+    def fake_request_json(url: str, timeout_sec: float) -> object:
+        params = parse_qs(urlparse(url).query)
+        seen.append(params)
+        return [hit] if set(params) == {"track_name"} else []
+
+    monkeypatch.setattr(service, "_request_json", fake_request_json)
+    reference = service.fetch_lyrics_reference("Queen - We Will Rock You.mp4", 134.5)
+
+    assert reference is not None
+    assert reference.artist_name == "Queen"
+    assert {"track_name"} in [set(params) for params in seen]
+
+
+def _we_will_rock_you_reference() -> LyricsReference:
+    synced = "\n".join(
+        [
+            "[00:12.84] Buddy, you're a boy, make a big noise",
+            "[00:15.58] Playing in the street, gonna be a big man someday",
+            "[00:18.50] You've got mud on your face, you big disgrace",
+            "[00:21.78] Kicking your can all over the place, singin'",
+            "[00:24.98] We will, we will rock you",
+            "[00:30.55] We will, we will rock you",
+            "[00:36.54] Buddy, you're a young man, hard man",
+            "[00:39.19] Shouting in the street, gonna take on the world someday",
+        ]
+    )
+    plain = "\n".join(line.split("] ", 1)[1] for line in synced.splitlines())
+    return LyricsReference(
+        track_name="We Will Rock You",
+        artist_name="Queen",
+        plain_lyrics=plain,
+        duration_sec=134.0,
+        score=1.2,
+        synced_lyrics=synced,
+    )
+
+
+def _we_will_rock_you_asr() -> TranscriptPayload:
+    # Real Groq timings: the video runs ~5.4s behind the LRC, and ASR missed
+    # the opening verse entirely.
+    return _payload(
+        [
+            (30.00, 30.40, "We"), (30.42, 31.60, "will,"), (31.70, 31.94, "we"),
+            (31.96, 32.70, "will"), (32.74, 33.30, "rock"), (33.36, 34.00, "you."),
+            (35.98, 36.30, "We"), (36.32, 37.60, "will,"), (37.66, 37.92, "we"),
+            (37.94, 38.50, "will"), (38.56, 39.30, "rock"), (39.34, 40.00, "you."),
+            (41.98, 42.48, "Buddy,"), (42.50, 42.58, "you're"), (42.60, 42.74, "a"),
+            (42.76, 42.98, "young"), (43.00, 43.46, "man,"), (43.48, 43.78, "hot"),
+            (43.80, 44.10, "man,"), (44.12, 44.44, "shouting"), (44.46, 44.74, "in"),
+            (44.76, 44.84, "the"), (44.86, 45.18, "street."), (45.20, 45.44, "Gonna"),
+            (45.46, 45.82, "take"), (45.84, 46.04, "on"), (46.06, 46.30, "the"),
+            (46.32, 46.68, "world"), (46.70, 47.20, "someday."),
+        ]
+    )
+
+
+def test_synced_rebuild_does_not_drag_unheard_first_verse_onto_first_asr_word() -> None:
+    result = align_reference_lyrics(
+        _we_will_rock_you_asr(), _we_will_rock_you_reference(), duration_sec=134.467
+    )
+
+    first = result.words[0]
+    assert first.text == "Buddy,"
+    # LRC 12.84s + ~5.4s offset, not the first ASR word at 30.0s.
+    assert 17.0 < first.start_sec < 20.0
+    starts = [word.start_sec for word in result.words]
+    assert starts == sorted(starts)
+
+
+def test_synced_rebuild_uses_asr_word_timing_inside_heard_lines() -> None:
+    result = align_reference_lyrics(
+        _we_will_rock_you_asr(), _we_will_rock_you_reference(), duration_sec=134.467
+    )
+
+    chorus = [word for word in result.words if 29.95 <= word.start_sec < 34.5]
+    assert [word.text for word in chorus] == ["We", "will,", "we", "will", "rock", "you"]
+    # Sung rhythm from ASR, not a flat even spread across the line.
+    assert [round(word.start_sec, 2) for word in chorus] == [30.0, 30.42, 31.7, 31.96, 32.74, 33.36]
+
+
+def test_parse_track_hints_reads_song_from_indian_piped_titles() -> None:
+    cases = {
+        "Veezha Veera Lyrical (Tamil) | OM | Dhanush | Mammootty | Sai Pallavi | Sai Abhyankkar.mp4": "Veezha Veera",
+        "Kaavaalaa - Video Song | Jailer | Superstar Rajinikanth | Tamannaah | Anirudh.mp4": "Kaavaalaa",
+        "Naatu Naatu Full Video Song (Telugu) | RRR Songs | NTR, Ram Charan | M M Keeravaani.mp4": "Naatu Naatu",
+        "Arabic Kuthu - Official Lyric Video | Beast | Thalapathy Vijay | Anirudh.mp4": "Arabic Kuthu",
+    }
+    for filename, track in cases.items():
+        assert parse_track_hints(filename) == (None, track, track), filename
+
+
+def test_lyrics_lookup_retries_transient_server_errors(monkeypatch) -> None:
+    from urllib.error import HTTPError
+
+    from app import lyrics_reference_service as service
+
+    calls: list[int] = []
+
+    class _Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self) -> bytes:
+            return b"[]"
+
+    def flaky_urlopen(request, timeout):
+        calls.append(1)
+        if len(calls) < 3:
+            raise HTTPError(request.full_url, 503, "Service Unavailable", {}, None)
+        return _Response()
+
+    monkeypatch.setattr(service, "urlopen", flaky_urlopen)
+    monkeypatch.setattr(service.time, "sleep", lambda _sec: None)
+
+    assert service._request_json("https://lrclib.net/api/search?q=x", 5.0) == []
+    assert len(calls) == 3
+
+
+def test_sarvam_window_timing_does_not_shift_or_duplicate_synced_lines() -> None:
+    """Sarvam stamps a whole ~25s request window, so its per-word times are
+    spread guesses. Lines must land on the LRC stamps, not on those guesses,
+    and the guessed copies must not survive next to the rebuilt lyrics."""
+    vocab = [
+        "pattaa", "katthi", "vetta", "ratham", "kattam", "suthu", "thatta",
+        "thundu", "pori", "theri", "vedi", "idichida", "sooranda", "othaikku",
+        "erangi", "nikkanum", "thottavan", "arandu", "motthama", "adangi",
+        "asacha", "kaathu", "padaiye", "therandu", "veezha", "veera", "theeya",
+        "eriyum", "ellaam", "veeranum", "seeranum", "sigaram", "kotti",
+    ]
+    # 26 distinct lines sung every 3.8s from 35s (after a 35s intro).
+    lyric_lines = [
+        (35.0 + 3.8 * i, " ".join(vocab[(i + k) % len(vocab)] + str(i) for k in range(5)))
+        for i in range(26)
+    ]
+    synced = "\n".join(
+        f"[{int(start // 60):02d}:{start % 60:05.2f}] {text}" for start, text in lyric_lines
+    )
+    reference = LyricsReference(
+        track_name="Veezha Veera",
+        artist_name="Sai Abhyankkar",
+        plain_lyrics="\n".join(text for _start, text in lyric_lines),
+        duration_sec=236.0,
+        score=0.96,
+        synced_lyrics=synced,
+    )
+    # Sarvam windows of 25s from 25s on: each window's lines are spread evenly
+    # over the whole window, so lines read early or late, never on time.
+    entries: list[tuple[float, float, str]] = []
+    for window_start in range(25, 150, 25):
+        window_lines = [
+            text for start, text in lyric_lines if window_start <= start < window_start + 25
+        ]
+        tokens = " ".join(window_lines).split()
+        if not tokens:
+            continue
+        step = 25.0 / len(tokens)
+        entries += [
+            (window_start + i * step, window_start + (i + 1) * step - 0.01, token)
+            for i, token in enumerate(tokens)
+        ]
+    payload = TranscriptPayload(
+        source="sarvam",
+        language="ta",
+        text=" ".join(text for _start, _end, text in entries),
+        words=[
+            TranscriptWordPayload(id=f"w{i}", text=text, start_sec=start, end_sec=end)
+            for i, (start, end, text) in enumerate(entries)
+        ],
+        is_mock=False,
+    )
+
+    result = align_reference_lyrics(payload, reference, duration_sec=238.0)
+
+    first_tokens = [text.split()[0] for _start, text in lyric_lines]
+    placed = {word.text: word.start_sec for word in result.words if word.text in first_tokens}
+    for (start, text), token in zip(lyric_lines, first_tokens):
+        assert abs(placed[token] - start) < 0.05, (token, placed[token], start)
+    assert sum(1 for word in result.words if word.text == first_tokens[0]) == 1
+
+
+def _kannada_reference() -> LyricsReference:
+    synced = "\n".join(
+        [
+            "[00:20.68] ಕಾಗದದ ದೋಣಿಯಲ್ಲಿ ನಾ ಕೂರುವಂತ ಹೊತ್ತಾಯಿತೇ",
+            "[00:28.45] ಕಾಣಿಸದ ಹನಿಯೊಂದು ಕಣ್ಣಲ್ಲೇ ಕೂತು ಮುತ್ತಾಯಿತೇ",
+            "[00:39.79] ಹಗುರಾದೀತೇನೋ ನನ್ನೆದೆಯ ಭಾರ",
+            "[00:44.24] ಕಂಡಿತೇನೋ ತಂಪಾದ ತೀರ",
+            "[00:51.09] ಸಿಕ್ಕೀತೆ ಮುಂದಿನ ದಾರಿ",
+            "[00:54.77] ನನ್ನೆಲ್ಲ ಕಲ್ಪನೆ ಮೀರಿ",
+        ]
+    )
+    return LyricsReference(
+        track_name="Kaagadada Doniyalli",
+        artist_name="Vasuki Vaibhav",
+        plain_lyrics="\n".join(line.split("] ", 1)[1] for line in synced.splitlines()),
+        duration_sec=265.0,
+        score=1.09,
+        synced_lyrics=synced,
+    )
+
+
+# Real Groq output for the song: same sounds, different word boundaries
+# ("ನಾಕುರುವನ್ತ" for "ನಾ ಕೂರುವಂತ"), which word-by-word matching cannot pair.
+_KANNADA_HEARD = (
+    "ನಾಕುರುವನ್ತ ಹತ್ತಾಯಿತೆ ಕಾಣಿ ಜದ ಹನಿಯಂದು ಕಣ್ನಲ್ಲೆ ಕೂತು ಮುತ್ತಾಯಿತೆ ಹಗುರಾದಿ "
+    "ತೇನು ನನ್ನೆ ದೇಯ ಭಾರ ಕಣ್ಡಿತೇನು ತಮ್ಪಾದ ತಿರಾ ಸಿಕ್ಕಿರ್ತೆ ಮುಂದಿನ ದಾರಿ ನನ್ನೆಲ್ಲ"
+)
+
+
+def test_language_from_lyrics_reads_the_script() -> None:
+    from app.lyrics_reference_service import language_from_lyrics
+
+    assert language_from_lyrics(_kannada_reference()) == "kn"
+    assert language_from_lyrics(_we_will_rock_you_reference()) is None
+    assert language_from_lyrics(None) is None
+
+
+def test_letter_coverage_ignores_word_boundaries() -> None:
+    from app.lyrics_reference_service import lyrics_letter_coverage
+
+    lyrics = _kannada_reference().plain_lyrics
+    assert lyrics_letter_coverage(_KANNADA_HEARD, lyrics) > 0.6
+    assert lyrics_letter_coverage("totally different english words here", lyrics) < 0.2
+
+
+def _kannada_payload() -> TranscriptPayload:
+    tokens = _KANNADA_HEARD.split()
+    return _payload([(23.8 + i * 1.5, 24.9 + i * 1.5, token) for i, token in enumerate(tokens)])
+
+
+def test_lyrics_become_transcript_for_alignment_when_words_do_not_pair(monkeypatch) -> None:
+    from app import forced_alignment_service
+    from app.lyrics_reference_service import _lyrics_for_forced_alignment
+
+    monkeypatch.setattr(forced_alignment_service, "forced_alignment_available", lambda: True)
+
+    result = _lyrics_for_forced_alignment(
+        _kannada_payload(), _kannada_reference(), duration_sec=265.9
+    )
+
+    assert result.source.endswith("_lyrics_ref")
+    assert result.words[0].text == "ಕಾಗದದ"
+    assert abs(result.words[0].start_sec - 20.68) < 0.01
+    assert result.words[0].id == "lyrics-sync-rebuild-0-0"
+
+
+def test_lyrics_not_used_without_alignment_or_for_another_song(monkeypatch) -> None:
+    from app import forced_alignment_service
+    from app.lyrics_reference_service import _lyrics_for_forced_alignment
+
+    payload = _kannada_payload()
+    monkeypatch.setattr(forced_alignment_service, "forced_alignment_available", lambda: False)
+    assert _lyrics_for_forced_alignment(payload, _kannada_reference(), duration_sec=265.9) is payload
+
+    monkeypatch.setattr(forced_alignment_service, "forced_alignment_available", lambda: True)
+    other_song = _payload([(1.0 + i, 1.8 + i, w) for i, w in enumerate("totally different english words here".split())])
+    assert _lyrics_for_forced_alignment(other_song, _kannada_reference(), duration_sec=265.9) is other_song
+
+
+def test_failed_lyrics_lookup_is_not_cached(monkeypatch) -> None:
+    from app import lyrics_reference_service as service
+
+    calls: list[str] = []
+
+    def flaky(filename, duration_sec):
+        calls.append(filename)
+        return None if len(calls) == 1 else _kannada_reference()
+
+    monkeypatch.setattr(service, "_fetch_lyrics_reference_uncached", flaky)
+    monkeypatch.setattr(service, "_REFERENCE_CACHE", {})
+
+    assert service.fetch_lyrics_reference("song.mp4", 265.0) is None
+    assert service.fetch_lyrics_reference("song.mp4", 265.0) is not None
+    assert service.fetch_lyrics_reference("song.mp4", 265.0) is not None
+    assert len(calls) == 2

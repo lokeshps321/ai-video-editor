@@ -11,7 +11,9 @@ import httpx
 
 from .broll_ai_service import extract_entities
 
-_WORD_RE = re.compile(r"[\w']+")
+# \w skips Indic vowel signs (combining marks), which would shred words like
+# "ಬಿಸಿಲು" into single letters; include the Indic blocks minus the dandas.
+_WORD_RE = re.compile(r"[\w'ऀ-ॣ०-෿]+")
 _SENTENCE_END_RE = re.compile(r"[.!?]$")
 _NUMBER_RE = re.compile(r"(?:\b\d+(?:\.\d+)?\b|[%$])")
 _STOP_WORDS = {
@@ -551,6 +553,36 @@ def _cloud_plan(
     return (validated or None, model)
 
 
+def _backfill_beat_text(
+    beats: list[dict[str, object]], words: list[dict[str, object]]
+) -> None:
+    """Restore spoken words on cloud beats that came back with timings only.
+
+    Without them, downstream search meaning is invented from nothing (e.g.
+    "talking head explainer" for a song lyric).
+    """
+    for beat in beats:
+        if str(beat.get("segment_text") or "").strip():
+            continue
+        start_sec = float(beat["start_sec"])  # type: ignore[arg-type]
+        end_sec = float(beat["end_sec"])  # type: ignore[arg-type]
+        window = [
+            word
+            for word in words
+            if start_sec
+            <= (float(word["start_sec"]) + float(word["end_sec"])) / 2  # type: ignore[arg-type]
+            <= end_sec
+        ]
+        if not window:
+            continue
+        text = " ".join(str(word["text"]) for word in window)
+        beat["segment_text"] = text
+        if not beat.get("anchor_word_ids"):
+            beat["anchor_word_ids"] = [str(word["id"]) for word in window]
+        if not str(beat.get("concept_text") or "").strip():
+            beat["concept_text"] = _extract_concepts(text)[0]
+
+
 def plan_broll(
     *,
     words: list[dict[str, object]],
@@ -578,6 +610,7 @@ def plan_broll(
     )
     if cloud_beats:
         beats = cloud_beats[:max_slots]
+        _backfill_beat_text(beats, words)
         fallback_used = False
     return {
         "plan_version": "v2",

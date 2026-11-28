@@ -6,7 +6,6 @@ import time as _time_module
 _perf_logger = _logging_module.getLogger(__name__)
 
 import base64
-import ctypes
 import gc
 import os
 import re
@@ -72,8 +71,6 @@ from ._transcription_filters import (  # noqa: F401
     _drop_words_in_nonvocal_regions,
     _normalize_words,
     _remove_hallucination_phrases_in_silence_gaps,
-    _song_validator_support_flags,
-    _stabilize_song_words_with_validator,
     _trim_known_head_hallucination,
     _trim_known_tail_hallucination,
     _trim_prompt_leakage_phrases,
@@ -824,61 +821,6 @@ def _resolve_groq_input_source(path: str) -> tuple[str, Path | None]:
     return prepared_path, None
 
 
-def stabilize_song_transcript(
-    payload: TranscriptPayload,
-    *,
-    path: str,
-    duration_sec: float,
-) -> TranscriptPayload:
-    if not payload.words or payload.is_mock:
-        return payload
-    if not _env_bool("TRANSCRIBE_SONG_VALIDATION_ENABLED", True):
-        return payload
-    if _runtime_mode() != "song":
-        return payload
-    max_duration_sec = _env_float(
-        "TRANSCRIBE_SONG_VALIDATION_MAX_DURATION_SEC", 120.0, 5.0
-    )
-    if float(duration_sec) > max_duration_sec:
-        return payload
-    if payload.source.endswith("_lyrics_ref"):
-        return payload
-
-    validator_model = (
-        os.getenv("TRANSCRIBE_SONG_VALIDATION_MODEL", "base.en") or "base.en"
-    ).strip() or "base.en"
-    validator_payload = _build_from_faster_whisper(
-        path,
-        duration_sec,
-        model_name=validator_model,
-        force_vad_filter=False,
-    )
-    if validator_payload is None or not validator_payload.words:
-        return payload
-
-    stabilized_words = _stabilize_song_words_with_validator(
-        payload.words,
-        validator_payload.words,
-        max(float(duration_sec), 0.0),
-    )
-    min_retained_words = _env_int("TRANSCRIBE_SONG_VALIDATION_MIN_RETAINED_WORDS", 3, 1)
-    min_retained_ratio = _env_float(
-        "TRANSCRIBE_SONG_VALIDATION_MIN_RETAINED_RATIO", 0.3, 0.0
-    )
-    if len(stabilized_words) >= max(
-        min_retained_words,
-        int(round(len(payload.words) * min_retained_ratio)),
-    ):
-        return TranscriptPayload(
-            source=f"{payload.source}_validated",
-            language=payload.language,
-            text=" ".join(word.text for word in stabilized_words).strip(),
-            words=stabilized_words,
-            is_mock=payload.is_mock,
-        )
-    return payload
-
-
 def _build_preprocess_filter_chain() -> str:
     default_chain = "pan=mono|c0=0.5*c0+0.5*c1"
     return (
@@ -954,293 +896,27 @@ def _prepare_transcription_source(
     return str(output_path), output_path
 
 
-@lru_cache(maxsize=1)
-def _prime_cuda_runtime_libraries() -> None:
-    # In venv installs, CUDA user-space libs can live under site-packages/nvidia/*/lib.
-    # Preload them so CTranslate2 can resolve CUDA 12 symbols without system-wide installs.
-    search_roots: list[Path] = []
-    site_dir = (
-        Path(sys.prefix)
-        / "lib"
-        / f"python{sys.version_info.major}.{sys.version_info.minor}"
-        / "site-packages"
-    )
-    search_roots.append(site_dir)
+def _strip_primed_cuda_library_paths(ld_library_path: str) -> str:
+    """Drop venv CUDA lib dirs from an LD_LIBRARY_PATH handed to the separator.
 
-    loaded_any = False
-    lib_names = [
-        "libcudart.so.12",
-        "libcublasLt.so.12",
-        "libcublas.so.12",
-        "libcudnn.so.9",
-        "libcudnn_ops_infer.so.9",
-        "libcudnn_cnn_infer.so.9",
+    The removed local-Whisper loader used to prepend them to this process's
+    LD_LIBRARY_PATH, and child processes inherit it. The vocal separator runs
+    under a different Python whose
+    onnxruntime is built against its own CUDA libs; forcing the venv's cuBLAS on
+    it fails every GPU MatMul (CUBLAS_STATUS_INVALID_VALUE), so isolation always
+    fell back to CPU (~5x slower).
+    """
+    venv_nvidia_root = str(Path(sys.prefix).resolve(strict=False)) + os.sep
+    kept = [
+        entry
+        for entry in ld_library_path.split(":")
+        if entry
+        and not (
+            str(Path(entry).resolve(strict=False)).startswith(venv_nvidia_root)
+            and f"{os.sep}nvidia{os.sep}" in entry
+        )
     ]
-    subdirs = [
-        ("nvidia", "cuda_runtime", "lib"),
-        ("nvidia", "cublas", "lib"),
-        ("nvidia", "cudnn", "lib"),
-    ]
-
-    for root in search_roots:
-        for subdir in subdirs:
-            lib_dir = root.joinpath(*subdir)
-            if not lib_dir.exists():
-                continue
-            for name in lib_names:
-                lib_path = lib_dir / name
-                if not lib_path.exists():
-                    continue
-                try:
-                    ctypes.CDLL(str(lib_path), mode=getattr(ctypes, "RTLD_GLOBAL", 0))
-                    loaded_any = True
-                except OSError:
-                    continue
-
-    if loaded_any:
-        ld_library_path = os.getenv("LD_LIBRARY_PATH", "")
-        paths = [
-            str(search_roots[0] / "nvidia" / "cuda_runtime" / "lib"),
-            str(search_roots[0] / "nvidia" / "cublas" / "lib"),
-            str(search_roots[0] / "nvidia" / "cudnn" / "lib"),
-        ]
-        merged = [path for path in paths if Path(path).exists()]
-        if ld_library_path:
-            merged.append(ld_library_path)
-        os.environ["LD_LIBRARY_PATH"] = ":".join(merged)
-
-
-# maxsize=1: keep only one Whisper model in memory at a time to prevent OOM.
-# Previously maxsize=4, which could cache 4 different models (~600MB-6GB total).
-@lru_cache(maxsize=1)
-def _load_faster_whisper_model(
-    model_name: str, device: str, compute_type: str
-) -> object:
-    _prime_cuda_runtime_libraries()
-    from faster_whisper import WhisperModel  # type: ignore[import-not-found]
-
-    return WhisperModel(model_name, device=device, compute_type=compute_type)
-
-
-@lru_cache(maxsize=1)
-def _gpu_available() -> bool:
-    _prime_cuda_runtime_libraries()
-    try:
-        import ctranslate2  # type: ignore[import-not-found]
-
-        return ctranslate2.get_cuda_device_count() > 0
-    except Exception:  # noqa: BLE001
-        return False
-
-
-def _resolve_device_and_compute_type() -> tuple[str, str]:
-    raw_device = (os.getenv("TRANSCRIBE_DEVICE", "auto") or "auto").strip().lower()
-    if raw_device in {"", "auto"}:
-        device = "cuda" if _gpu_available() else "cpu"
-    else:
-        device = raw_device
-
-    raw_compute = (
-        (os.getenv("TRANSCRIBE_COMPUTE_TYPE", "auto") or "auto").strip().lower()
-    )
-    if raw_compute in {"", "auto"}:
-        if device == "cuda":
-            compute_type = (
-                os.getenv("TRANSCRIBE_COMPUTE_TYPE_CUDA", "float16") or "float16"
-            ).strip() or "float16"
-        else:
-            compute_type = (
-                os.getenv("TRANSCRIBE_COMPUTE_TYPE_CPU", "int8") or "int8"
-            ).strip() or "int8"
-    else:
-        compute_type = raw_compute
-    return device, compute_type
-
-
-def _build_from_faster_whisper(
-    path: str,
-    duration_sec: float,
-    *,
-    model_name: str | None = None,
-    beam_size: int | None = None,
-    force_vad_filter: bool | None = None,
-    language_hint: str | None = None,
-) -> TranscriptPayload | None:
-    transcribe_path, cleanup_path = _prepare_transcription_source(path)
-    resolved_model_name = (
-        model_name or os.getenv("TRANSCRIBE_MODEL", "base.en")
-    ).strip() or "base.en"
-    device, compute_type = _resolve_device_and_compute_type()
-
-    try:
-        try:
-            model = _load_faster_whisper_model(
-                resolved_model_name, device, compute_type
-            )
-        except Exception:  # noqa: BLE001
-            if device == "cuda":
-                # CUDA may be unavailable despite configuration; retry on CPU.
-                try:
-                    model = _load_faster_whisper_model(
-                        resolved_model_name,
-                        "cpu",
-                        (
-                            os.getenv("TRANSCRIBE_COMPUTE_TYPE_CPU", "int8") or "int8"
-                        ).strip()
-                        or "int8",
-                    )
-                except Exception:  # noqa: BLE001
-                    return None
-            else:
-                return None
-
-        transcribe_kwargs: dict[str, object] = {
-            "beam_size": int(beam_size)
-            if beam_size is not None
-            else _env_int("TRANSCRIBE_BEAM_SIZE", 5, 1),
-            "word_timestamps": True,
-            "condition_on_previous_text": _env_bool(
-                "TRANSCRIBE_CONDITION_ON_PREVIOUS_TEXT", False
-            ),
-            "no_speech_threshold": _env_float(
-                "TRANSCRIBE_NO_SPEECH_THRESHOLD", 0.6, 0.0
-            ),
-            "log_prob_threshold": _env_float(
-                "TRANSCRIBE_LOG_PROB_THRESHOLD", -1.0, -10.0
-            ),
-        }
-        # Temperature fallback: start deterministic, retry with higher temperature on failure
-        raw_temps = (os.getenv("TRANSCRIBE_TEMPERATURE", "") or "").strip()
-        if raw_temps:
-            try:
-                temps = [float(t.strip()) for t in raw_temps.split(",") if t.strip()]
-                if len(temps) == 1:
-                    transcribe_kwargs["temperature"] = temps[0]
-                elif temps:
-                    transcribe_kwargs["temperature"] = temps
-            except ValueError:
-                pass  # Use faster-whisper default
-        language = (
-            _normalize_language_code(language_hint)
-            or (os.getenv("TRANSCRIBE_LANGUAGE", "") or "").strip()
-        )
-        if language:
-            transcribe_kwargs["language"] = language
-        initial_prompt = (os.getenv("TRANSCRIBE_INITIAL_PROMPT", "") or "").strip()
-        if initial_prompt:
-            transcribe_kwargs["initial_prompt"] = initial_prompt
-        vad_filter_enabled = (
-            _env_bool("TRANSCRIBE_VAD_FILTER", False)
-            if force_vad_filter is None
-            else force_vad_filter
-        )
-        if vad_filter_enabled:
-            transcribe_kwargs["vad_filter"] = True
-            transcribe_kwargs["vad_parameters"] = {"min_silence_duration_ms": 250}
-
-        try:
-            segments, info = model.transcribe(transcribe_path, **transcribe_kwargs)
-        except Exception:  # noqa: BLE001
-            if device == "cuda":
-                # CUDA may partially initialize but fail during decode (e.g., missing user-space CUDA libs).
-                try:
-                    cpu_compute_type = (
-                        os.getenv("TRANSCRIBE_COMPUTE_TYPE_CPU", "int8") or "int8"
-                    ).strip() or "int8"
-                    cpu_model = _load_faster_whisper_model(
-                        resolved_model_name, "cpu", cpu_compute_type
-                    )
-                    segments, info = cpu_model.transcribe(
-                        transcribe_path, **transcribe_kwargs
-                    )
-                except Exception:  # noqa: BLE001
-                    return None
-            else:
-                return None
-
-        words: list[TranscriptWordPayload] = []
-        for segment in segments:
-            segment_text = _clean_word(str(getattr(segment, "text", "") or ""))
-            segment_start = float(getattr(segment, "start", 0.0) or 0.0)
-            segment_end = float(
-                getattr(segment, "end", segment_start + 0.2) or (segment_start + 0.2)
-            )
-
-            segment_words = list(getattr(segment, "words", []) or [])
-            if segment_words:
-                for word in segment_words:
-                    token = _clean_word(str(getattr(word, "word", "") or ""))
-                    if not token:
-                        continue
-                    start_sec = float(
-                        getattr(word, "start", segment_start) or segment_start
-                    )
-                    end_sec = float(
-                        getattr(word, "end", max(start_sec + 0.05, segment_end))
-                        or max(start_sec + 0.05, segment_end)
-                    )
-                    confidence = _normalize_confidence(
-                        getattr(word, "probability", None)
-                    )
-                    words.append(
-                        TranscriptWordPayload(
-                            id=str(uuid4()),
-                            text=token,
-                            start_sec=start_sec,
-                            end_sec=end_sec,
-                            confidence=confidence,
-                        )
-                    )
-                continue
-
-            if not segment_text:
-                continue
-            parts = segment_text.split()
-            if not parts:
-                continue
-            span = max(segment_end - segment_start, 0.1)
-            step = span / len(parts)
-            for idx, token in enumerate(parts):
-                start_sec = segment_start + (idx * step)
-                end_sec = segment_start + ((idx + 1) * step)
-                words.append(
-                    TranscriptWordPayload(
-                        id=str(uuid4()),
-                        text=token,
-                        start_sec=start_sec,
-                        end_sec=end_sec,
-                        confidence=None,
-                    )
-                )
-
-        normalized = _apply_word_filters(
-            _normalize_words(words, duration_sec),
-            duration_sec,
-            audio_path=transcribe_path,
-        )
-        if len(normalized) < 2:
-            return None
-        text = " ".join(item.text for item in normalized)
-        language = getattr(info, "language", None)
-        return TranscriptPayload(
-            source="faster_whisper",
-            language=str(language) if language else None,
-            text=text,
-            words=normalized,
-            is_mock=False,
-        )
-    finally:
-        if cleanup_path is not None:
-            cleanup_path.unlink(missing_ok=True)
-        # Release memory from model inference tensors
-        gc.collect()
-        try:
-            import torch
-
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except Exception:  # noqa: BLE001
-            pass
+    return ":".join(kept)
 
 
 def _min_expected_word_count(duration_sec: float) -> int:
@@ -1879,6 +1555,25 @@ def _cleanup_temp_path(path: Path | None) -> None:
         pass
 
 
+@lru_cache(maxsize=1)
+def _nvidia_gpu_present() -> bool:
+    """Ask the NVIDIA driver directly whether a GPU exists.
+
+    This used to load the local Whisper engine (ctranslate2) just to count GPUs,
+    which also injected its CUDA libraries into every child process.
+    """
+    nvidia_smi = shutil.which("nvidia-smi")
+    if not nvidia_smi:
+        return False
+    try:
+        result = subprocess.run(
+            [nvidia_smi, "-L"], capture_output=True, text=True, check=False, timeout=10
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and "GPU" in (result.stdout or "")
+
+
 def _resolve_vocal_isolation_device() -> str:
     raw_device = (
         (os.getenv("TRANSCRIBE_VOCAL_ISOLATION_DEVICE", "auto") or "auto")
@@ -1886,7 +1581,7 @@ def _resolve_vocal_isolation_device() -> str:
         .lower()
     )
     if raw_device in {"", "auto"}:
-        return "cuda" if _gpu_available() else "cpu"
+        return "cuda" if _nvidia_gpu_present() else "cpu"
     if raw_device in {"cpu", "cuda"}:
         return raw_device
     return "cpu"
@@ -2163,6 +1858,13 @@ def _prepare_vocal_stem_with_command(
         # Without this the separator caches weights under /tmp, which the OS
         # clears on reboot; isolation then fails silently on the next run.
         run_env["AUDIO_SEPARATOR_MODEL_DIR"] = _vocal_isolation_model_dir()
+        cleaned_ld_path = _strip_primed_cuda_library_paths(
+            run_env.get("LD_LIBRARY_PATH", "")
+        )
+        if cleaned_ld_path:
+            run_env["LD_LIBRARY_PATH"] = cleaned_ld_path
+        else:
+            run_env.pop("LD_LIBRARY_PATH", None)
         if env_overrides:
             run_env.update(env_overrides)
         return subprocess.run(
@@ -2675,6 +2377,29 @@ def consume_vocal_isolation_warning() -> str | None:
     )
 
 
+def cached_vocal_stem_path(path: str) -> Path:
+    """Where an isolated vocal stem for ``path`` is kept for reuse."""
+    source_path = Path(path)
+    return source_path.parent / f"{source_path.stem}_vocals.wav"
+
+
+def _cache_vocal_stem(path: str, stem_path: str) -> None:
+    """Keep the isolated vocals next to the media.
+
+    Regenerating then skips separation, and word alignment (which runs after
+    recognition, once the temp stem is gone) can time words on clean vocals.
+    """
+    if not _env_bool("TRANSCRIBE_VOCAL_ISOLATION_CACHE", True):
+        return
+    target = cached_vocal_stem_path(path)
+    if not Path(path).exists() or target.exists():
+        return
+    try:
+        shutil.copyfile(stem_path, target)
+    except OSError as exc:
+        _perf_logger.warning("[transcribe] could not cache vocal stem: %s", exc)
+
+
 def _prepare_vocal_isolation_source(path: str) -> tuple[str, Path | None]:
     if not _env_bool("TRANSCRIBE_VOCAL_ISOLATION_ENABLED", True):
         _set_vocal_isolation_status("disabled")
@@ -2738,6 +2463,7 @@ def _prepare_vocal_isolation_source(path: str) -> tuple[str, Path | None]:
             and Path(prepared_source).exists()
         ):
             _set_vocal_isolation_status("ok")
+            _cache_vocal_stem(path, prepared_source)
             return prepared_source, cleanup_path
         _cleanup_temp_path(cleanup_path)
 

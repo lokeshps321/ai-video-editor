@@ -70,6 +70,16 @@ except ImportError:
     INDIC_LIB_AVAILABLE = False
     logger.warning("indic-transliteration library not available, using basic fallback")
 
+# Candidate reranking reads the script through indic-transliteration; without
+# it, IndicXlit's own best guess is used as before.
+try:
+    from ._transliteration_rerank import RERANK_LANGUAGES, pick_romanization
+except ImportError:
+    RERANK_LANGUAGES = frozenset()
+
+    def pick_romanization(word: str, lang: str, candidates: list[str]) -> str:
+        return candidates[0] if candidates else word
+
 
 @lru_cache(maxsize=1)
 def _get_genai_client(api_key: str):
@@ -226,6 +236,27 @@ _TOKEN_CACHE_MAX = 200_000
 _TOKEN_CACHE_ENGINE: object | None = None
 
 
+# Choose among IndicXlit's candidates by agreement with the script's sounds
+# (see _transliteration_rerank). Off: keep the model's single best guess.
+USE_XLIT_RERANK = _env_bool("TRANSLITERATE_RERANK", True)
+
+
+def _indicxlit_candidates(engine, token: str, lang_code: str) -> list[str]:
+    """The model's best guess first, then its other beam candidates."""
+    best = engine.translit_word(token, lang_code=lang_code, topk=1)
+    if not USE_XLIT_RERANK or lang_code not in RERANK_LANGUAGES:
+        return [str(best[0]).lower()] if best else []
+    # topk=1 and a wider beam rank differently; the right spelling is often
+    # only in the wider list ("patta" behind "batta").
+    more = engine.translit_word(token, lang_code=lang_code, topk=4)
+    candidates: list[str] = []
+    for candidate in list(best) + list(more):
+        candidate = str(candidate).lower()
+        if candidate and candidate not in candidates:
+            candidates.append(candidate)
+    return candidates
+
+
 def _transliterate_words_with_indicxlit(
     words: list[dict], script: str
 ) -> list[dict] | None:
@@ -263,14 +294,14 @@ def _transliterate_words_with_indicxlit(
             results.append(new_word)
             continue
         try:
-            candidates = engine.translit_word(token, lang_code=lang_code, topk=1)
+            candidates = _indicxlit_candidates(engine, token, lang_code)
         except Exception as exc:  # noqa: BLE001
             logger.warning("IndicXlit word transliteration failed: %s", exc)
             return None
         if not candidates:
             new_word["text"] = original_text
         else:
-            new_word["text"] = str(candidates[0]).lower()
+            new_word["text"] = pick_romanization(token, lang_code, candidates)
         if len(_TOKEN_CACHE) >= _TOKEN_CACHE_MAX:
             _TOKEN_CACHE.clear()
         _TOKEN_CACHE[cache_key] = str(new_word["text"])

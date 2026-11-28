@@ -393,8 +393,16 @@ _YTDLP_COOKIE_HINTS = (
     "use --cookies",
     "login required",
     "this video is private",
-    "age",
+    # Not a bare "age": that matched "Downloading webpage" in every log, so any
+    # failure (e.g. a mid-download 403) was misreported as a sign-in demand.
+    "age-restricted",
+    "confirm your age",
+    "inappropriate for some users",
 )
+
+
+def _is_ytdlp_forbidden(output: str) -> bool:
+    return "http error 403" in output.lower()
 
 
 def _ytdlp_failure_message(detail: str) -> str:
@@ -402,6 +410,15 @@ def _ytdlp_failure_message(detail: str) -> str:
     if not detail:
         return "URL ingestion failed with yt-dlp"
     lowered = detail.lower()
+    if _is_ytdlp_forbidden(detail) and not any(
+        hint in lowered for hint in _YTDLP_COOKIE_HINTS
+    ):
+        return (
+            "YouTube cut the download off (HTTP 403). This usually means yt-dlp "
+            "is out of date for YouTube's latest changes. Update it with: "
+            "python3 -m pip install --user -U 'yt-dlp[default]'\n\n"
+            f"{detail}"
+        )
     if any(hint in lowered for hint in _YTDLP_COOKIE_HINTS):
         return (
             "YouTube is asking this server to sign in. Set YTDLP_COOKIES_FILE "
@@ -436,6 +453,10 @@ def download_video_with_ytdlp(
         "--merge-output-format",
         "mp4",
         "--newline",
+        "--retries",
+        "10",
+        "--fragment-retries",
+        "10",
     ]
     # YouTube now gates its media URLs behind a JS signature/"n" challenge.
     # Solving it needs both a JS runtime (only deno is enabled by default, so
@@ -463,17 +484,19 @@ def download_video_with_ytdlp(
         normalized_url,
     ]
     _emit_progress(progress_callback, 5, "Downloading video...")
-    process = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
-    assert process.stdout is not None
-    output_chunks: list[str] = []
     last_reported = -1
-    try:
+
+    def _run_ytdlp() -> tuple[int, str]:
+        nonlocal last_reported
+        process = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        assert process.stdout is not None
+        output_chunks: list[str] = []
         try:
             for line in process.stdout:
                 output_chunks.append(line)
@@ -488,13 +511,31 @@ def download_video_with_ytdlp(
                     continue
                 last_reported = percent
                 _emit_progress(progress_callback, percent, "Downloading video...")
-            returncode = process.wait()
+            return process.wait(), "".join(output_chunks)
         except Exception:
             process.kill()
             process.wait(timeout=10)
             raise
 
-        combined_output = "".join(output_chunks)
+    # YouTube media URLs can expire mid-download with a 403. A fresh run gets
+    # new URLs and resumes the partial file, so retry before giving up.
+    forbidden_retries = max(0, int(os.getenv("YTDLP_FORBIDDEN_RETRIES", "2")))
+    try:
+        returncode, combined_output = _run_ytdlp()
+        while (
+            returncode != 0
+            and forbidden_retries > 0
+            and _is_ytdlp_forbidden(combined_output)
+        ):
+            forbidden_retries -= 1
+            logger.warning("yt-dlp hit HTTP 403 mid-download; retrying with fresh URLs")
+            _emit_progress(
+                progress_callback,
+                max(last_reported, 5),
+                "YouTube interrupted the download, resuming...",
+            )
+            returncode, combined_output = _run_ytdlp()
+
         if returncode != 0:
             detail = combined_output.strip()
             raise RuntimeError(_ytdlp_failure_message(detail))

@@ -27,6 +27,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "./lib/api";
+import { countOwnCutawayVideos } from "./lib/brollSources";
 import {
   consumePendingUploadFile,
   filenameToProjectName,
@@ -499,13 +500,13 @@ function resolveBrollGenerationPlan(
   transcript: Transcript,
   intensity: BrollIntensity,
   mode: BrollAutoMode,
-  projectVideoCount: number,
+  ownCutawayVideoCount: number,
 ): BrollGenerationPlan {
   const baseMaxSlots = computeBrollSlotBudget(project, transcript);
   const intensityMultiplier =
     intensity === "low" ? 0.82 : intensity === "high" ? 1.2 : 1.0;
   const isVertical = project.height >= project.width;
-  const hasEnoughLocalBroll = projectVideoCount >= 2;
+  const hasEnoughLocalBroll = ownCutawayVideoCount >= 2;
 
   if (mode === "fast") {
     const maxSlots = clampInt(
@@ -1225,6 +1226,11 @@ function App() {
     [media],
   );
 
+  const ownCutawayVideoCount = useMemo(
+    () => countOwnCutawayVideos(media, transcript?.asset_id),
+    [media, transcript?.asset_id],
+  );
+
   const selectedVideoAsset = useMemo(() => {
     if (!selectedAssetId) return videoAssets[0] ?? null;
     return videoAssets.find((asset) => asset.id === selectedAssetId) ?? null;
@@ -1289,9 +1295,9 @@ function App() {
       transcript,
       brollIntensity,
       brollAutoMode,
-      videoAssets.length,
+      ownCutawayVideoCount,
     );
-  }, [brollAutoMode, brollIntensity, project, transcript, videoAssets.length]);
+  }, [brollAutoMode, brollIntensity, ownCutawayVideoCount, project, transcript]);
 
   const videoClips = useMemo<Clip[]>(() => {
     if (!project) return [];
@@ -2285,6 +2291,15 @@ function App() {
       setLockedLaneIds(readLockedLaneIds(nextProject.id));
       lastAppliedSignatureRef.current = "";
       lastAutoCutFailedSignatureRef.current = null;
+      // Stop tracking the previous project's transcript job. It keeps running
+      // on the server and its transcript loads when that project is reopened;
+      // tracking it here fetched its result under the new project id (404).
+      setTranscriptJob(null);
+      setGeneratingTranscript(false);
+      setTranscriptStartedAtMs(null);
+      setTranscriptStageStartedAtMs(null);
+      setTranscriptStageBaseProgress(0);
+      setTranscriptElapsedSec(0);
       transcriptJobResultHandledRef.current = null;
       undoStack.current = [];
       redoStack.current = [];
@@ -5152,8 +5167,20 @@ function App() {
   }, [generatingTranscript, transcriptJob]);
 
 
+  const transcriptJobProjectId = transcriptJob?.project_id;
   useEffect(() => {
     if (!project?.id || !transcriptJobId) return;
+
+    // A job started before switching projects can still land in state (the
+    // start request resolves after the switch). It belongs to another project.
+    if (transcriptJobProjectId && transcriptJobProjectId !== project.id) {
+      setTranscriptJob(null);
+      setGeneratingTranscript(false);
+      setTranscriptStartedAtMs(null);
+      setTranscriptStageStartedAtMs(null);
+      setTranscriptStageBaseProgress(0);
+      return;
+    }
 
     if (transcriptJobStatus === "completed") {
       if (transcriptJobResultHandledRef.current === transcriptJobId) return;
@@ -5161,7 +5188,7 @@ function App() {
       void (async () => {
         try {
           const response = await api.getTranscriptGenerateResult(
-            project.id,
+            transcriptJobProjectId ?? project.id,
             transcriptJobId,
           );
           await applyTranscriptGenerationResult(response);
@@ -5205,6 +5232,7 @@ function App() {
   }, [
     project?.id,
     transcriptJobId,
+    transcriptJobProjectId,
     transcriptJobStatus,
     transcriptJob?.error,
     applyTranscriptGenerationResult,
@@ -5688,7 +5716,7 @@ function App() {
         transcript,
         brollIntensity,
         brollAutoMode,
-        videoAssets.length,
+        ownCutawayVideoCount,
       );
       const queued = await api.suggestBrollAsync(project.id, {
         transcript_id: transcript.id,
@@ -5765,7 +5793,7 @@ function App() {
       transcript,
       brollIntensity,
       brollAutoMode,
-      videoAssets.length,
+      ownCutawayVideoCount,
     );
     setNotice(
       `Auto-applying ${plan.modeLabel} B-roll. Target runtime: ${plan.runtimeHint}.` +

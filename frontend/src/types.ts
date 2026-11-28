@@ -153,6 +153,7 @@ export type MediaAsset = {
   filename: string;
   storage_path: string;
   duration_sec: number | null;
+  source_type?: string | null;
 };
 
 export type PromptParse = {

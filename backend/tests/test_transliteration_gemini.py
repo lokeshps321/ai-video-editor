@@ -346,6 +346,8 @@ def test_indicxlit_disabled_by_default_in_tests():
 
 def test_indicxlit_batch_preserves_word_count(monkeypatch):
     monkeypatch.setattr(ts, "USE_INDICXLIT", True)
+    # One model call per word; candidate reranking (two calls) is covered below.
+    monkeypatch.setattr(ts, "USE_XLIT_RERANK", False)
     engine = _FakeXlitEngine(lambda w, lc: [f"{w}-{lc}"])
     monkeypatch.setattr(ts, "_indicxlit_engine", lambda: engine)
     words = [
@@ -491,3 +493,21 @@ def test_gemini_is_off_by_default():
     """Free-tier Gemini (5 req/min) is too unreliable as the primary path;
     IndicXlit is the default engine instead."""
     assert ts.USE_LLM_TRANSLITERATION is False
+
+
+def test_indicxlit_reranks_candidates_for_tested_languages(monkeypatch):
+    """The model's best guess "batta" loses to its own candidate "patta",
+    which matches பட்டா's sounds; repeated words are not re-run."""
+    monkeypatch.setattr(ts, "USE_INDICXLIT", True)
+    monkeypatch.setattr(ts, "USE_XLIT_RERANK", True)
+    engine = _FakeXlitEngine(lambda w, lc: ["batta", "patta", "bhatta"])
+    monkeypatch.setattr(ts, "_indicxlit_engine", lambda: engine)
+    ts._TOKEN_CACHE.clear()
+
+    out = ts._transliterate_words_with_indicxlit(
+        [{"id": "w0", "text": "பட்டா"}, {"id": "w1", "text": "பட்டா"}], "tamil"
+    )
+
+    assert [w["text"] for w in out] == ["patta", "patta"]
+    assert engine.calls == [("பட்டா", "ta"), ("பட்டா", "ta")]  # best + wider beam, once
+
