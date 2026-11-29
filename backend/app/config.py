@@ -39,6 +39,7 @@ class Settings:
     tmp_dir: str
     allowed_origins: list[str]
     max_upload_mb: int
+    url_ingest_enabled: bool
     storage_backend: str
     ffmpeg_bin: str
     ffprobe_bin: str
@@ -110,6 +111,9 @@ def get_settings() -> Settings:
             )
         ),
         max_upload_mb=int(os.getenv("MAX_UPLOAD_MB", "1024")),
+        # "Add from URL" (YouTube etc.). Turn off on hosted servers where
+        # downloading third-party videos is not wanted; uploads still work.
+        url_ingest_enabled=_as_bool(os.getenv("URL_INGEST_ENABLED", "true"), True),
         storage_backend=os.getenv("STORAGE_BACKEND", "local").lower(),
         ffmpeg_bin=os.getenv("FFMPEG_BIN", "ffmpeg"),
         ffprobe_bin=os.getenv("FFPROBE_BIN", "ffprobe"),

@@ -1,5 +1,12 @@
-import { Fragment, useState, type CSSProperties, type RefObject } from "react";
+import {
+  Fragment,
+  useEffect,
+  useState,
+  type CSSProperties,
+  type RefObject,
+} from "react";
 import { FileVideo, Link2, UploadCloud, Zap } from "lucide-react";
+import { api } from "../lib/api";
 import type { ExportAspectRatio, Job } from "../types";
 import "./PreviewDock.css";
 
@@ -100,6 +107,25 @@ export function PreviewDock({
 }: PreviewDockProps) {
   const [videoDragOver, setVideoDragOver] = useState(false);
   const [ingestUrlValue, setIngestUrlValue] = useState("");
+  // The server decides whether "Add from URL" is offered (off on hosted
+  // deployments). Hidden until it answers, so it never flashes on and off.
+  const [urlIngestEnabled, setUrlIngestEnabled] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getIngestConfig()
+      .then((config) => {
+        if (!cancelled) setUrlIngestEnabled(config.url_ingest_enabled);
+      })
+      .catch(() => {
+        // Older backend without the endpoint: keep the previous behaviour.
+        if (!cancelled) setUrlIngestEnabled(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const submitIngestUrl = () => {
     const url = ingestUrlValue.trim();
@@ -159,30 +185,32 @@ export function PreviewDock({
               <UploadCloud size={16} />
               {uploading ? "Uploading..." : "Choose Video"}
             </label>
-            <div className="onboardingUrlRow">
-              <input
-                type="url"
-                className="onboardingUrlInput"
-                placeholder="or paste a video link (YouTube, .mp4 ...)"
-                value={ingestUrlValue}
-                disabled={ingestingUrl || uploading}
-                onChange={(event) => setIngestUrlValue(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") submitIngestUrl();
-                }}
-              />
-              <button
-                type="button"
-                className="onboardingUrlBtn"
-                disabled={!ingestUrlValue.trim() || ingestingUrl || uploading}
-                onClick={submitIngestUrl}
-              >
-                <Link2 size={14} />
-                {ingestingUrl
-                  ? `Fetching ${Math.max(0, Math.min(100, Math.round(ingestProgress)))}%`
-                  : "Add from URL"}
-              </button>
-            </div>
+            {urlIngestEnabled && (
+              <div className="onboardingUrlRow">
+                <input
+                  type="url"
+                  className="onboardingUrlInput"
+                  placeholder="or paste a video link (YouTube, .mp4 ...)"
+                  value={ingestUrlValue}
+                  disabled={ingestingUrl || uploading}
+                  onChange={(event) => setIngestUrlValue(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") submitIngestUrl();
+                  }}
+                />
+                <button
+                  type="button"
+                  className="onboardingUrlBtn"
+                  disabled={!ingestUrlValue.trim() || ingestingUrl || uploading}
+                  onClick={submitIngestUrl}
+                >
+                  <Link2 size={14} />
+                  {ingestingUrl
+                    ? `Fetching ${Math.max(0, Math.min(100, Math.round(ingestProgress)))}%`
+                    : "Add from URL"}
+                </button>
+              </div>
+            )}
             {ingestingUrl && (
               <div
                 className="ingestProgressCard"
@@ -352,7 +380,9 @@ export function PreviewDock({
           <span>Editor frame: {previewFrameAspectRatio}</span>
           {showExportFrameGuide &&
             previewFrameAspectRatio === "16:9" &&
-            exportAspectRatio === "9:16" && <span>Portrait export guide on</span>}
+            exportAspectRatio === "9:16" && (
+              <span>Portrait export guide on</span>
+            )}
           {previewRenderBusy && previewSource && (
             <span>Showing last rendered preview while update runs.</span>
           )}
@@ -386,7 +416,10 @@ export function PreviewDock({
               </button>
             ))}
           </div>
-          <button onClick={onQueuePreview} disabled={!canRenderPreview || queueingPreview}>
+          <button
+            onClick={onQueuePreview}
+            disabled={!canRenderPreview || queueingPreview}
+          >
             {queueingPreview ? "Queueing..." : "Render Preview"}
           </button>
         </div>

@@ -317,6 +317,9 @@ export const api = {
       },
     ),
 
+  getIngestConfig: (): Promise<{ url_ingest_enabled: boolean }> =>
+    request<{ url_ingest_enabled: boolean }>("/api/v1/ingest/config"),
+
   ingestUrl: (projectId: string, url: string): Promise<Job> =>
     request<Job>(
       `/api/v1/ingest/url?project_id=${encodeURIComponent(projectId)}`,
